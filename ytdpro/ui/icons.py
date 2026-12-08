@@ -69,6 +69,9 @@ PATHS: dict[str, str] = {
     "copy": '<rect x="8" y="8" width="12" height="12" rx="2.5"/>'
     '<path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
     "stop": '<rect x="6" y="6" width="12" height="12" rx="3"/>',
+    "pause": '<rect x="6.5" y="5" width="3.6" height="14" rx="1.4"/>'
+    '<rect x="13.9" y="5" width="3.6" height="14" rx="1.4"/>',
+    "play": '<path d="M8 5.5v13l10.5-6.5z"/>',
     "chevron-down": '<path d="M6.5 9.5l5.5 5.5 5.5-5.5"/>',
     "chevron-up": '<path d="M6.5 14.5L12 9l5.5 5.5"/>',
     "select-all": '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8.3 12.3l2.6 2.6 '
@@ -165,25 +168,37 @@ def refresh() -> None:
 # ----------------------------------------------------------------------
 # the app icon, painted so it never depends on a file being present
 # ----------------------------------------------------------------------
-def app_pixmap(size: int = 256, accent: str = "#3d8bff", accent2: str = "#8b5cf6") -> QPixmap:
+def app_pixmap(size: int = 256, accent: str = "#3d8bff", accent2: str = "#8b5cf6",
+               inset: float = 0.06, background: bool = True) -> QPixmap:
+    """The app's logo. ``inset`` is the transparent margin, as a fraction of ``size``.
+
+    ``background=False`` draws only the white glyph, for icon formats that put
+    their own background behind it (Android's adaptive icons).
+    """
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     s = float(size)
+    # The artwork is drawn for a 6% margin; scale it about the centre for others.
+    scale = (1 - 2 * inset) / 0.88
+    p.translate(s / 2, s / 2)
+    p.scale(scale, scale)
+    p.translate(-s / 2, -s / 2)
     rect = QRectF(s * 0.06, s * 0.06, s * 0.88, s * 0.88)
-    grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    grad.setColorAt(0.0, QColor(accent2))
-    grad.setColorAt(1.0, QColor(accent))
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(grad)
-    p.drawRoundedRect(rect, s * 0.24, s * 0.24)
-    # soft top sheen
-    sheen = QLinearGradient(rect.topLeft(), rect.center())
-    sheen.setColorAt(0.0, QColor(255, 255, 255, 70))
-    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-    p.setBrush(sheen)
-    p.drawRoundedRect(rect, s * 0.24, s * 0.24)
+    if background:
+        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        grad.setColorAt(0.0, QColor(accent2))
+        grad.setColorAt(1.0, QColor(accent))
+        p.setBrush(grad)
+        p.drawRoundedRect(rect, s * 0.24, s * 0.24)
+        # soft top sheen
+        sheen = QLinearGradient(rect.topLeft(), rect.center())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 70))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(sheen)
+        p.drawRoundedRect(rect, s * 0.24, s * 0.24)
     # play triangle + down bar
     path = QPainterPath()
     path.moveTo(QPointF(s * 0.40, s * 0.28))

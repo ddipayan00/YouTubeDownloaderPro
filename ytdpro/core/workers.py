@@ -51,6 +51,7 @@ class DownloadWorker(QRunnable):
         self.destination = destination
         self.preset = preset
         self.cancel_event = cancel_event or threading.Event()
+        self.pause_event = threading.Event()  # set = paused
         self.concurrent_fragments = concurrent_fragments
         self.output_template = output_template
         self._last_emit = 0.0
@@ -60,6 +61,16 @@ class DownloadWorker(QRunnable):
 
     def cancel(self) -> None:
         self.cancel_event.set()
+
+    def pause(self) -> None:
+        self.pause_event.set()
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+
+    @property
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
 
     def _on_progress(self, progress: Progress) -> None:
         now = time.monotonic()
@@ -81,6 +92,19 @@ class DownloadWorker(QRunnable):
             self.signals.cancelled.emit(task_id)
             return
 
+        # Paused before it got a thread: hold here rather than start transferring.
+        try:
+            engine.wait_while_paused(
+                self.pause_event,
+                self.cancel_event,
+                on_paused=lambda: self.signals.progress.emit(
+                    task_id, Progress(status=TaskStatus.PAUSED)
+                ),
+            )
+        except engine.DownloadCancelled:
+            self.signals.cancelled.emit(task_id)
+            return
+
         self.signals.started.emit(task_id)
         self.signals.progress.emit(task_id, Progress(status=TaskStatus.FETCHING))
         try:
@@ -89,6 +113,7 @@ class DownloadWorker(QRunnable):
                 self.destination,
                 self.preset,
                 cancel_event=self.cancel_event,
+                pause_event=self.pause_event,
                 on_progress=self._on_progress,
                 log_callback=self._on_log,
                 concurrent_fragments=self.concurrent_fragments,
@@ -187,6 +212,32 @@ class DownloadPool:
     def cancel_all(self) -> None:
         for worker in self._workers.values():
             worker.cancel()
+
+    def pause(self, task_id: int) -> None:
+        worker = self._workers.get(task_id)
+        if worker is not None:
+            worker.pause()
+
+    def resume(self, task_id: int) -> None:
+        worker = self._workers.get(task_id)
+        if worker is not None:
+            worker.resume()
+
+    def pause_all(self) -> None:
+        for worker in self._workers.values():
+            worker.pause()
+
+    def resume_all(self) -> None:
+        for worker in self._workers.values():
+            worker.resume()
+
+    def is_paused(self, task_id: int) -> bool:
+        worker = self._workers.get(task_id)
+        return worker is not None and worker.is_paused
+
+    @property
+    def any_paused(self) -> bool:
+        return any(w.is_paused for w in self._workers.values())
 
     def release(self, task_id: int) -> None:
         """Drop a finished worker so its signals object can be collected."""

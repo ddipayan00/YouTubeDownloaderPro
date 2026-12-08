@@ -91,3 +91,145 @@ def preset_by_label(label: str) -> QualityPreset:
         if preset.label == label:
             return preset
     return VIDEO_PRESETS[0]
+
+
+# ----------------------------------------------------------------------------
+# Presentation: what the quality picker shows next to each preset.
+# ----------------------------------------------------------------------------
+
+_HEIGHT_BADGES = ((2160, "4K"), (1440, "2K"), (1080, "FHD"), (720, "HD"))
+
+
+def preset_height(preset: QualityPreset) -> int:
+    """The height cap a fixed-resolution preset asks for, or 0 if it has none."""
+    head = preset.label.split("p", 1)[0]
+    return int(head) if head.isdigit() else 0
+
+
+def preset_group(preset: QualityPreset) -> str:
+    """Which section of the picker the preset belongs to."""
+    if preset.audio_only:
+        return "Audio only"
+    if preset_height(preset):
+        return "Fixed resolution"
+    return "Automatic"
+
+
+def preset_badge(preset: QualityPreset) -> str:
+    """A short tag such as 4K, HD or MP3."""
+    if preset.audio_only:
+        return preset.audio_codec.upper()
+    height = preset_height(preset)
+    for minimum, badge in _HEIGHT_BADGES:
+        if height >= minimum:
+            return badge
+    if height:
+        return "SD"
+    return {"Best available": "MAX", "Best compatible (H.264)": "H.264"}.get(preset.label, "MIN")
+
+
+def preset_hint(preset: QualityPreset) -> str:
+    """One line describing what the preset gives you, before any video is loaded."""
+    height = preset_height(preset)
+    if preset.audio_only:
+        return {
+            "mp3": "Plays everywhere · 192 kbps",
+            "m4a": "AAC, no re-encoding · smaller and faster",
+        }.get(preset.audio_codec, "Audio track only")
+    if height > _COMPATIBLE_TIER_MAX:
+        return f"Up to {height}p · VP9 or AV1"
+    if height:
+        return f"Up to {height}p · H.264, plays everywhere"
+    return {
+        "Best available": "Highest resolution and bitrate offered",
+        "Best compatible (H.264)": "Best quality that plays on any device",
+        "Smallest file": "Lowest quality · saves space and data",
+    }.get(preset.label, "")
+
+
+# ----------------------------------------------------------------------------
+# Per-video estimates, from the format list yt-dlp returns with the metadata.
+# ----------------------------------------------------------------------------
+
+
+def _size(fmt: dict, duration: float) -> int:
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    if size:
+        return int(size)
+    tbr = fmt.get("tbr") or 0
+    return int(tbr * 125 * duration) if tbr and duration else 0  # kbit/s -> bytes
+
+
+def _has_video(fmt: dict) -> bool:
+    return fmt.get("vcodec") not in (None, "none") and bool(fmt.get("height"))
+
+
+def _audio_only(fmt: dict) -> bool:
+    return fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none")
+
+
+def _rank(fmt: dict) -> tuple:
+    return (fmt.get("height") or 0, fmt.get("tbr") or fmt.get("abr") or 0)
+
+
+def max_height(info: dict) -> int:
+    """The tallest video stream on offer, or 0 if the list has none."""
+    return max((f.get("height") or 0 for f in info.get("formats") or [] if _has_video(f)),
+               default=0)
+
+
+@dataclass(frozen=True)
+class PresetEstimate:
+    """What a preset would actually fetch for one specific video."""
+
+    height: int = 0  # 0 for audio or when unknown
+    size_bytes: int = 0  # 0 when the site does not say
+    capped: bool = False  # the video does not go as high as the preset asks
+
+
+def estimate(info: dict, preset: QualityPreset) -> PresetEstimate:
+    """Approximate the resolution and size a preset yields for this video.
+
+    This mirrors the preset selectors closely enough for a hint in the picker;
+    yt-dlp makes the real choice when the download starts.
+    """
+    formats = info.get("formats") or []
+    duration = float(info.get("duration") or 0)
+    videos = [f for f in formats if _has_video(f)]
+    audios = [f for f in formats if _audio_only(f)]
+
+    def best_audio(prefer_mp4a: bool, worst: bool = False) -> dict | None:
+        pool = audios
+        if prefer_mp4a:
+            pool = [a for a in audios if str(a.get("acodec", "")).startswith("mp4a")] or audios
+        if not pool:
+            return None
+        return (min if worst else max)(pool, key=_rank)
+
+    if preset.audio_only:
+        audio = best_audio(preset.audio_codec == "m4a")
+        if audio is None:
+            return PresetEstimate()
+        if preset.audio_codec == "mp3" and duration:
+            return PresetEstimate(size_bytes=int(192 * 125 * duration))
+        return PresetEstimate(size_bytes=_size(audio, duration))
+
+    if not videos:
+        return PresetEstimate()
+
+    height = preset_height(preset)
+    worst = preset.label == "Smallest file"
+    compatible = preset.label == "Best compatible (H.264)" or 0 < height <= _COMPATIBLE_TIER_MAX
+    pool = [v for v in videos if not height or (v.get("height") or 0) <= height]
+    if not pool:
+        pool = [min(videos, key=_rank)]
+    if compatible:
+        pool = [v for v in pool if str(v.get("vcodec", "")).startswith("avc1")] or pool
+    video = (min if worst else max)(pool, key=_rank)
+    audio = None
+    if video.get("acodec") in (None, "none"):
+        audio = best_audio(compatible, worst)
+    size_v, size_a = _size(video, duration), _size(audio, duration) if audio else 0
+    total = size_v + size_a if size_v and (size_a or audio is None) else 0
+    got = int(video.get("height") or 0)
+    return PresetEstimate(height=got, size_bytes=total, capped=bool(height) and got < height)

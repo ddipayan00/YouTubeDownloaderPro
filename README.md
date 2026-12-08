@@ -1,8 +1,8 @@
 # YouTube Downloader Pro
 
-A desktop YouTube downloader built with **PySide6 (Qt)** and **yt-dlp**. Download a single
-video, or queue a whole playlist and pull several videos down at once — with live per-video
-progress, speed and ETA.
+A YouTube downloader built with **PySide6 (Qt)** and **yt-dlp** for Windows, macOS and Linux,
+plus an **Android app**. Download a single video, or queue a whole playlist and pull several
+videos down at once — with live per-video progress, speed and ETA, and pause/resume.
 
 ![Playlist tab](assets/screenshot-playlist.png)
 
@@ -24,6 +24,9 @@ progress, speed and ETA.
 - Live progress bar with size, speed and ETA.
 
 **Throughout**
+- **Pause and resume** a download, a whole playlist run, or one video from its right-click
+  menu (`Ctrl+Shift+P`). A paused transfer holds its partial file and carries on from the
+  same byte when resumed.
 - Cancel cleanly at any point — a whole run, or one video from its right-click menu.
 - A translucent glass interface with smooth animations everywhere — page transitions,
   gliding progress bars, smooth wheel scrolling and non-blocking notifications.
@@ -37,6 +40,10 @@ progress, speed and ETA.
 - Optional speed limit, embedded title/channel/chapters, and embedded English subtitles.
 - Desktop notifications when a download finishes while the app is in the background.
 - Filter the playlist queue and retry every failed video with one click.
+- A **quality picker** grouped into automatic, fixed-resolution and audio choices, each with
+  a badge (4K, FHD, HD, MP3…) and a one-line description. Once a video is loaded it shows
+  the resolution and an estimated file size for every choice, and dims the ones the video
+  does not go up to.
 - Twelve quality presets from 4K down to 144p, plus MP3 and M4A audio extraction.
 - Sub-1080p presets prefer **H.264 + AAC**, so the files play on anything. 1440p/4K take the
   best available stream, since YouTube only publishes those as VP9/AV1.
@@ -87,6 +94,46 @@ The status bar tells you which state you are in on every launch.
 
 ---
 
+### Linux: add it to your applications menu
+
+The Linux download is a folder with the program inside. To get a menu entry with the app's
+icon, run the installer that sits next to it (no root needed):
+
+```bash
+tar xzf youtube-downloader-pro-linux-x86_64.tar.gz
+cd youtube-downloader-pro
+./install.sh              # ./install.sh --uninstall removes it again
+```
+
+---
+
+## Android
+
+Download `youtube-downloader-pro-android.apk` from the
+[latest release](https://github.com/ddipayan00/YouTubeDownloaderPro/releases/latest) on
+your phone and open it. Android asks once to allow installing apps from your browser or file
+manager. Needs Android 7 or newer.
+
+- Paste a link, or **share** a video to the app straight from the YouTube app.
+- Pick 1080p, 720p, 480p, 360p or audio only; each shows its size before you download.
+- Pause, resume and cancel. Files go to `Download/YouTube Downloader Pro` and show up in
+  your gallery and music apps.
+
+Phones have no ffmpeg, so the app downloads the H.264 video and the AAC audio separately and
+joins them with Android's own `MediaMuxer`. That keeps files playable everywhere and caps
+video at 1080p, the highest YouTube serves in H.264.
+
+The source is in [`mobile/`](mobile), built with [Briefcase](https://briefcase.readthedocs.io)
+and [Toga](https://toga.readthedocs.io):
+
+```bash
+cd mobile
+pip install briefcase
+briefcase run android        # builds, then starts it on an emulator or a connected phone
+```
+
+---
+
 ## Using it
 
 **A single video** — paste a link (or drop it on the window), optionally hit *Fetch* to
@@ -116,6 +163,7 @@ parallelism saves. If you see videos failing in bursts, lower it.
 | `Ctrl+1` … `Ctrl+4` | Video / Playlist / History / Settings |
 | `Ctrl+D` / `Ctrl+P` | Video / Playlist |
 | `Ctrl+,` | Settings |
+| `Ctrl+Shift+P` | Pause or resume downloads |
 | `Ctrl+L` | Show or hide the activity log |
 | `Ctrl+T` | Toggle dark / light theme |
 | `Ctrl+Q` | Quit |
@@ -162,12 +210,20 @@ macOS Apple Silicon and macOS Intel — and uploads one archive per platform. Th
 only way to produce every executable without owning every machine.
 
 ```bash
-git tag v2.0.0 && git push origin v2.0.0
+git tag v1.0.1 && git push origin v1.0.1
 ```
 
-Pushing a `v*` tag also attaches the four archives to a GitHub release. Pushes and PRs to
+The same workflow also builds and signs the Android APK. Pushing a `v*` tag attaches all
+five to a GitHub release. Pushes and PRs to
 `main` build the same artifacts without releasing, so packaging breakage shows up as a red
 check rather than as a surprise on release day.
+
+### Icons
+
+`tools/make_icons.py` renders the logo the app draws at runtime into `assets/icon.ico`
+(Windows, embedded in the `.exe`), `assets/icon.icns` (the macOS `.app`), `assets/icon.png`
+(Linux, installed by `install.sh`) and the Android launcher icons. Rerun it after changing
+the artwork.
 
 ### What the build includes
 
@@ -224,8 +280,17 @@ ytdpro/
     ├── icons.py           Inline SVG icon set, tinted per theme
     └── common.py          Shared widgets (Card, StatRow) and link helpers
 
+mobile/                    Android app (Briefcase + Toga)
+└── src/youtubedownloaderpro/
+    ├── app.py             The screen: link, preview, quality, progress
+    ├── downloader.py      Plans and runs a download: H.264 video + AAC audio, pause/cancel
+    └── android_bridge.py  Shared storage, MediaMuxer merge, gallery scan, shared links
+
+packaging/linux/install.sh Adds the Linux build to the applications menu
+
 tools/
 ├── fetch_ffmpeg.py        Downloads a static ffmpeg/ffprobe for this platform
+├── make_icons.py          Renders the app icon for every platform
 └── smoke_test.py          Launches a packaged build and verifies it starts
 ```
 
@@ -256,7 +321,8 @@ python -m pytest
 
 Covers the pure logic — format selection and its ffmpeg fallback, byte/duration/speed
 formatting, task state, error translation, folder-name sanitisation, download extras,
-history persistence, link classification and theme colour maths. No network needed.
+history persistence, link classification, theme colour maths, pausing, the quality
+picker's size estimates and the Android app's download planning. No network needed.
 
 The design and rationale behind the current interface are in
 [docs/UI_REVAMP_PLAN.md](docs/UI_REVAMP_PLAN.md).
@@ -279,4 +345,4 @@ YouTube's Terms of Service. That is on you.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-Version:1.0.0
+Version: 1.0.1

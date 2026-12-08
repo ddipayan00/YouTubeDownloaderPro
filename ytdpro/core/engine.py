@@ -10,6 +10,7 @@ import logging
 import shutil
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -299,12 +300,41 @@ def build_download_options(
     return options
 
 
+PAUSE_POLL_S = 0.2
+
+
+def wait_while_paused(
+    pause_event: threading.Event | None,
+    cancel_event: threading.Event | None,
+    *,
+    on_paused: Callable[[], None] | None = None,
+) -> bool:
+    """Block the calling (download) thread while ``pause_event`` is set.
+
+    yt-dlp calls its progress hook from the thread doing the transfer, so
+    holding the hook holds the transfer: nothing is read from the socket and the
+    partial ``.part`` file stays where it is. If the server drops the idle
+    connection meanwhile, yt-dlp's own retry resumes from the bytes on disk.
+    Cancelling still works while paused. Returns True if it actually paused.
+    """
+    if pause_event is None or not pause_event.is_set():
+        return False
+    if on_paused is not None:
+        on_paused()
+    while pause_event.is_set():
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelled
+        time.sleep(PAUSE_POLL_S)
+    return True
+
+
 def download(
     task: DownloadTask,
     destination: Path,
     preset: QualityPreset,
     *,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     concurrent_fragments: int = 4,
@@ -314,9 +344,11 @@ def download(
     """Download one video. Returns the final file path.
 
     Raises :class:`DownloadCancelled` if ``cancel_event`` is set part-way through.
+    While ``pause_event`` is set the download holds still (see :func:`wait_while_paused`).
     """
     destination.mkdir(parents=True, exist_ok=True)
     final_path = ""
+    last: list[Progress] = [Progress(status=TaskStatus.DOWNLOADING)]
 
     def check_cancelled() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -325,8 +357,11 @@ def download(
     def progress_hook(data: dict) -> None:
         check_cancelled()
         status = data.get("status")
+        if status == "downloading":
+            wait_while_paused(pause_event, cancel_event, on_paused=_announce_pause)
         if status == "downloading" and on_progress:
-            on_progress(_build_progress(data))
+            last[0] = _build_progress(data)
+            on_progress(last[0])
         elif status == "finished" and on_progress:
             # The stream is on disk; ffmpeg merge/extract may still follow.
             on_progress(
@@ -336,6 +371,20 @@ def download(
                     downloaded_bytes=int(data.get("downloaded_bytes") or 0),
                     total_bytes=int(data.get("total_bytes") or 0),
                     filename=data.get("filename", ""),
+                )
+            )
+
+    def _announce_pause() -> None:
+        if on_progress:
+            prev = last[0]
+            on_progress(
+                Progress(
+                    status=TaskStatus.PAUSED,
+                    percent=prev.percent,
+                    downloaded_bytes=prev.downloaded_bytes,
+                    total_bytes=prev.total_bytes,
+                    format_note=prev.format_note,
+                    filename=prev.filename,
                 )
             )
 

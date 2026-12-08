@@ -1,4 +1,4 @@
-# Builds a standalone app for every desktop OS.
+# Builds a standalone app for every desktop OS, plus the Android APK.
 #
 # PyInstaller cannot cross-compile — a Windows .exe has to be produced on
 # Windows, a macOS .app on macOS. So each target gets its own runner, and the
@@ -103,15 +103,108 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      ARTIFACT: youtube-downloader-pro-android
+    steps:
+      - uses: actions/checkout@v7
+
+      # The APK's Python is Chaquopy's build of the same version as the host.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install Briefcase
+        run: python -m pip install --upgrade pip briefcase==0.4.7
+
+      # Briefcase downloads a JDK and the Android SDK on first use; the SDK
+      # asks to accept Google's licence terms, which "yes" does.
+      - name: Build release APK
+        run: |
+          yes | briefcase create android --no-input
+          briefcase build android --no-input
+          briefcase package android --no-input -p apk
+
+      # Signed with the same key every release, so phones accept updates over
+      # an installed copy. Without the secrets (forks, PRs) it falls back to a
+      # debug-signed APK, which installs fine but cannot update a release one.
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          unsigned=$(find dist -name "*.apk" | head -n 1)
+          echo "Unsigned APK: $unsigned"
+          tools=$(ls -d "$HOME"/.cache/briefcase/tools/android_sdk/build-tools/* | sort -V | tail -n 1)
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            "$tools/zipalign" -f -p 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+            "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" \
+              --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEYSTORE_PASSWORD \
+              --out "$GITHUB_WORKSPACE/$ARTIFACT.apk" "$RUNNER_TEMP/aligned.apk"
+            rm -f "$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::No signing secrets; building a debug-signed APK instead."
+            briefcase package android --no-input -p debug-apk
+            cp "$(find dist -name '*debug*.apk' | head -n 1)" "$GITHUB_WORKSPACE/$ARTIFACT.apk"
+          fi
+          "$tools/apksigner" verify --print-certs "$GITHUB_WORKSPACE/$ARTIFACT.apk" | head -n 3
+
+      # Run the signed APK on a real Android system: the self-test exercises
+      # shared storage and the MediaMuxer merge, which no desktop test can.
+      - name: Enable KVM for the emulator
+        working-directory: .
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Test on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash mobile/tools/emulator_smoke.sh ${{ env.ARTIFACT }}.apk emulator-smoke
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-emulator-smoke
+          path: emulator-smoke/
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}.apk
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Attach builds to release
-    needs: build
+    needs: [build, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      # Only the app builds; the emulator screenshots and logs stay CI-only.
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: youtube-downloader-pro-*
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:

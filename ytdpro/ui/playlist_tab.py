@@ -18,7 +18,6 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -29,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.formats import ALL_PRESETS, preset_by_label
+from ..core.formats import preset_by_label
 from ..core.history import HistoryEntry
 from ..core.tasks import DownloadTask, Progress, TaskStatus
 from ..core.workers import DownloadPool, DownloadWorker, PlaylistFetchWorker
@@ -50,6 +49,7 @@ from .playlist_model import (
     PlaylistModel,
     ProgressDelegate,
 )
+from .quality import QualityCombo
 from .theme import Palette
 from .widgets import ResponsiveRow, ToggleSwitch
 
@@ -92,6 +92,7 @@ class PlaylistTab(QWidget):
         self._delegate = ProgressDelegate(palette, self)
         self._playlist_title = ""
         self._running = False
+        self._paused_all = False
         self._remaining = 0
         self._run_tasks: list[DownloadTask] = []
         self._run_preset_label = ""
@@ -152,11 +153,10 @@ class PlaylistTab(QWidget):
         card = Card("Options")
 
         first = ResponsiveRow(spacing=12)
-        self.quality_combo = QComboBox()
-        self.quality_combo.addItems([p.label for p in ALL_PRESETS])
+        self.quality_combo = QualityCombo()
         self.quality_combo.setCurrentText(self._settings.quality)
         self.quality_combo.currentTextChanged.connect(self._on_quality_changed)
-        self.quality_combo.setMinimumWidth(180)
+        self.quality_combo.setMinimumWidth(200)
 
         self.parallel_spin = QSpinBox()
         self.parallel_spin.setRange(MIN_PARALLEL, MAX_PARALLEL)
@@ -197,6 +197,11 @@ class PlaylistTab(QWidget):
         self.download_button.setMinimumWidth(170)
         self.download_button.clicked.connect(self.start_downloads)
 
+        self.pause_button = button("Pause all", icon="pause",
+                                   tooltip="Pause every download in this run (Ctrl+Shift+P)")
+        self.pause_button.setMinimumWidth(124)
+        self.pause_button.clicked.connect(self.toggle_pause)
+
         self.cancel_button = button("Cancel all", icon="stop")
         self.cancel_button.clicked.connect(self.cancel_all)
 
@@ -208,6 +213,7 @@ class PlaylistTab(QWidget):
         self.open_folder_button.clicked.connect(self._open_folder)
 
         actions.add(self.download_button)
+        actions.add(self.pause_button)
         actions.add(self.cancel_button)
         actions.add(self.retry_button)
         actions.add_stretch(1)
@@ -396,6 +402,10 @@ class PlaylistTab(QWidget):
         has_tasks = bool(self._model.tasks)
         self.download_button.setEnabled(not running and has_tasks)
         self.cancel_button.setEnabled(running)
+        self.pause_button.setEnabled(running)
+        if not running:
+            self._paused_all = False
+            self._show_paused(False)
         self.retry_button.setEnabled(not running and bool(self._retryable()))
         self.fetch_button.setEnabled(not running)
         self.url_edit.setReadOnly(running)
@@ -425,10 +435,13 @@ class PlaylistTab(QWidget):
         failed = counts.get(TaskStatus.FAILED, 0)
         cancelled = counts.get(TaskStatus.CANCELLED, 0)
         active = sum(n for s, n in counts.items() if s.is_active)
+        paused = counts.get(TaskStatus.PAUSED, 0)
 
         parts = [f"{selected} of {len(tasks)} selected", f"{done} done"]
         if active:
             parts.append(f"{active} downloading")
+        if paused:
+            parts.append(f"{paused} paused")
         if failed:
             parts.append(f"{failed} failed")
         if cancelled:
@@ -576,6 +589,53 @@ class PlaylistTab(QWidget):
             self._pool.submit(worker)
         self._update_summary()
 
+    @property
+    def is_paused(self) -> bool:
+        return self._running and self._paused_all
+
+    def _show_paused(self, paused: bool) -> None:
+        self.pause_button.setText("Resume all" if paused else "Pause all")
+        icons.bind(self.pause_button, "play" if paused else "pause", "text_muted", 16)
+
+    @Slot()
+    def toggle_pause(self) -> None:
+        """Pause every download in the run (queued ones wait too), or resume them."""
+        if not self._running:
+            return
+        self._paused_all = not self._paused_all
+        if self._paused_all:
+            self._pool.pause_all()
+            self.overall_progress.set_tone("warning")
+            self.status_message.emit("Downloads paused.")
+            self.log_message.emit("Paused all downloads.")
+        else:
+            self._pool.resume_all()
+            for task in self._run_tasks:
+                self._mark_resumed(task)
+            self.overall_progress.set_tone("accent")
+            self.status_message.emit("Resuming downloads…")
+            self.log_message.emit("Resumed all downloads.")
+        self._show_paused(self._paused_all)
+        self._schedule_summary()
+
+    def _mark_resumed(self, task: DownloadTask) -> None:
+        if task.status is TaskStatus.PAUSED:
+            self._model.set_status(task.task_id, TaskStatus.DOWNLOADING)
+
+    def _pause_task(self, task: DownloadTask) -> None:
+        self._pool.pause(task.task_id)
+        self.log_message.emit(f"[{task.index}] Paused.")
+
+    def _resume_task(self, task: DownloadTask) -> None:
+        self._pool.resume(task.task_id)
+        self._mark_resumed(task)
+        self.log_message.emit(f"[{task.index}] Resumed.")
+        # Resuming one video out of a paused run means the run is no longer all-paused.
+        if self._paused_all:
+            self._paused_all = False
+            self._show_paused(False)
+            self.overall_progress.set_tone("accent")
+
     @Slot()
     def cancel_all(self) -> None:
         self._pool.cancel_all()
@@ -589,6 +649,8 @@ class PlaylistTab(QWidget):
 
     @Slot(int, object)
     def _on_task_progress(self, task_id: int, progress: Progress) -> None:
+        if progress.status is TaskStatus.DOWNLOADING and self._pool.is_paused(task_id):
+            return  # a last update raced the pause; keep the row on "Paused"
         self._model.update_progress(task_id, progress)
         self._schedule_summary()
 
@@ -680,7 +742,13 @@ class PlaylistTab(QWidget):
 
         menu = make_menu(self)
         colour = theme.current().text_muted
-        if task.status.is_active or (task.status is TaskStatus.QUEUED and self._running):
+        if task.status.is_running or (task.status is TaskStatus.QUEUED and self._running):
+            if self._pool.is_paused(task.task_id):
+                menu.addAction(icons.icon("play", colour, 16), "Resume this download",
+                               lambda: self._resume_task(task))
+            else:
+                menu.addAction(icons.icon("pause", colour, 16), "Pause this download",
+                               lambda: self._pause_task(task))
             menu.addAction(icons.icon("stop", colour, 16), "Cancel this download",
                            lambda: self._pool.cancel(task.task_id))
         menu.addAction(icons.icon("copy", colour, 16), "Copy video link",

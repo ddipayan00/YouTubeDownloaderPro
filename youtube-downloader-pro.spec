@@ -9,6 +9,8 @@ Anything in ./bin (ffmpeg, ffprobe) is bundled so the app works on a machine
 with no ffmpeg installed.
 """
 
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -17,6 +19,12 @@ IS_MACOS = sys.platform == "darwin"
 
 APP_NAME = "YouTube Downloader Pro" if IS_MACOS else "youtube-downloader-pro"
 BUNDLE_ID = "com.ddipayan00.youtubedownloaderpro"
+IS_LINUX = not IS_WINDOWS and not IS_MACOS
+
+# One version number, read from the package rather than repeated here.
+VERSION = re.search(
+    r'__version__\s*=\s*"([^"]+)"', Path("ytdpro/__init__.py").read_text(encoding="utf-8")
+).group(1)
 
 # ---------------------------------------------------------------- ffmpeg ----
 # Collected into "bin" so it sits next to the app's other internals; the
@@ -33,6 +41,9 @@ if bin_dir.is_dir():
 
 # ------------------------------------------------------------------ icon ----
 # Each platform wants its own format; a missing file just means no custom icon.
+# tools/make_icons.py renders all of them from the logo the app paints at runtime.
+# Linux executables cannot carry an icon: there it ships beside the program,
+# for packaging/linux/install.sh to put in the applications menu.
 icon_candidates = {
     "win32": "assets/icon.ico",
     "darwin": "assets/icon.icns",
@@ -168,11 +179,18 @@ if IS_MACOS:
         icon=icon,
         bundle_identifier=BUNDLE_ID,
         info_plist={
-            "CFBundleShortVersionString": "2.0.0",
-            "CFBundleVersion": "2.0.0",
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
             "NSHighResolutionCapable": True,
             # Qt apps must not be treated as a background agent.
             "LSBackgroundOnly": False,
             "LSMinimumSystemVersion": "11.0",
         },
     )
+
+# Linux: the icon and the menu installer go next to the executable.
+if IS_LINUX:
+    out_dir = Path(DISTPATH) / APP_NAME
+    if Path("assets/icon.png").is_file():
+        shutil.copy2("assets/icon.png", out_dir / f"{APP_NAME}.png")
+    shutil.copy2("packaging/linux/install.sh", out_dir / "install.sh")

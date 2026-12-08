@@ -9,7 +9,6 @@ from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.formats import ALL_PRESETS, preset_by_label
+from ..core.formats import preset_by_label
 from ..core.history import HistoryEntry
 from ..core.tasks import (
     DownloadTask,
@@ -30,8 +29,10 @@ from ..core.tasks import (
 )
 from ..core.workers import DownloadPool, DownloadWorker, VideoInfoWorker
 from ..settings import Settings
+from . import icons
 from .common import Card, StatRow, button, elide, looks_like_url
 from .effects import AnimatedProgressBar, ToastSpec, fade_in
+from .quality import QualityCombo
 from .widgets import ResponsiveRow, RoundedImage
 
 THUMB_W, THUMB_H = 192, 108
@@ -132,11 +133,10 @@ class SingleVideoTab(QWidget):
         card = Card("Download")
 
         options = ResponsiveRow(spacing=12)
-        self.quality_combo = QComboBox()
-        self.quality_combo.addItems([p.label for p in ALL_PRESETS])
+        self.quality_combo = QualityCombo()
         self.quality_combo.setCurrentText(self._settings.quality)
         self.quality_combo.currentTextChanged.connect(self._on_quality_changed)
-        self.quality_combo.setMinimumWidth(190)
+        self.quality_combo.setMinimumWidth(210)
 
         folder = QWidget()
         folder_row = QHBoxLayout(folder)
@@ -161,6 +161,11 @@ class SingleVideoTab(QWidget):
         self.download_button.setMinimumWidth(150)
         self.download_button.clicked.connect(self.start_download)
 
+        self.pause_button = button("Pause", icon="pause",
+                                   tooltip="Pause the download and pick it up later (Ctrl+Shift+P)")
+        self.pause_button.setMinimumWidth(104)
+        self.pause_button.clicked.connect(self.toggle_pause)
+
         self.cancel_button = button("Cancel", icon="stop")
         self.cancel_button.clicked.connect(self.cancel_download)
 
@@ -168,6 +173,7 @@ class SingleVideoTab(QWidget):
         self.open_folder_button.clicked.connect(self._open_folder)
 
         actions.add(self.download_button)
+        actions.add(self.pause_button)
         actions.add(self.cancel_button)
         actions.add_stretch(1)
         actions.add(self.open_folder_button)
@@ -221,6 +227,9 @@ class SingleVideoTab(QWidget):
         self._running = running
         self.download_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
+        self.pause_button.setEnabled(running)
+        if not running:
+            self._show_paused(False)
         self.fetch_button.setEnabled(not running)
         self.url_edit.setReadOnly(running)
         self.quality_combo.setEnabled(not running)
@@ -283,6 +292,7 @@ class SingleVideoTab(QWidget):
     def _on_info_ready(self, info: dict) -> None:
         self._fetch_done()
         self._info = info
+        self.quality_combo.set_video_info(info)
         self.video_title.setText(elide(info.get("title", "Untitled"), 120))
         pieces = [
             info.get("uploader") or info.get("channel") or "",
@@ -308,6 +318,7 @@ class SingleVideoTab(QWidget):
     @Slot(str)
     def _on_info_failed(self, error: str) -> None:
         self._fetch_done()
+        self.quality_combo.set_video_info(None)
         self.stats.set("status", "—")
         self.status_message.emit("Could not read that link.")
         self.log_message.emit(f"Metadata error: {error}")
@@ -361,6 +372,32 @@ class SingleVideoTab(QWidget):
         self.log_message.emit(f"Starting download: {url} [{preset.label}]")
         self._pool.submit(worker)
 
+    @property
+    def is_paused(self) -> bool:
+        return self._running and self._worker is not None and self._worker.is_paused
+
+    def _show_paused(self, paused: bool) -> None:
+        self.pause_button.setText("Resume" if paused else "Pause")
+        icons.bind(self.pause_button, "play" if paused else "pause", "text_muted", 16)
+
+    @Slot()
+    def toggle_pause(self) -> None:
+        """Pause a running download, or resume a paused one."""
+        if not self._running or self._worker is None:
+            return
+        if self._worker.is_paused:
+            self._worker.resume()
+            self._show_paused(False)
+            self.progress_bar.set_tone("accent")
+            self.stats.set("status", "Resuming")
+            self.status_message.emit("Resuming download…")
+            self.log_message.emit("Download resumed.")
+        else:
+            self._worker.pause()
+            self._show_paused(True)
+            self.status_message.emit("Pausing…")
+            self.log_message.emit("Download paused.")
+
     @Slot()
     def cancel_download(self) -> None:
         if self._worker is not None:
@@ -381,6 +418,18 @@ class SingleVideoTab(QWidget):
         if progress.status is TaskStatus.FETCHING:
             self.stats.set("status", "Preparing")
             return
+        if progress.status is TaskStatus.PAUSED:
+            self.progress_bar.set_busy(False)
+            self.progress_bar.set_tone("warning")
+            if progress.percent:
+                self.progress_bar.set_percent(progress.percent)
+            self.stats.set("status", f"Paused · {progress.percent:.0f}%")
+            self.stats.set("speed", "—")
+            self.stats.set("eta", "—")
+            self.status_message.emit("Download paused.")
+            return
+        if self.is_paused:
+            return  # a last update raced the pause; keep showing "Paused"
         # Live streams and some formats report no total: sweep instead of sitting at 0%.
         self.progress_bar.set_busy(not progress.total_bytes)
         self.progress_bar.set_tone("accent")

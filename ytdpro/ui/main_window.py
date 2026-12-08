@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
             # Older muscle memory: Ctrl+D video, Ctrl+P playlist.
             (QKeySequence("Ctrl+D"), lambda: self.sidebar.set_current(PAGE_VIDEO)),
             (QKeySequence("Ctrl+P"), lambda: self.sidebar.set_current(PAGE_PLAYLIST)),
+            (QKeySequence("Ctrl+Shift+P"), self.toggle_pause),
         ]
         for i in range(len(PAGES)):
             bindings.append(
@@ -244,6 +245,16 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(index)
         if self.sidebar.current_index() != index:
             self.sidebar.set_current(index)
+
+    def toggle_pause(self) -> None:
+        """Pause or resume downloads: the visible page's first, else whichever is busy."""
+        pages = [self.single_tab, self.playlist_tab]
+        if self.current_page() == PAGE_PLAYLIST:
+            pages.reverse()
+        for page in pages:
+            if page.is_busy:
+                page.toggle_pause()
+                return
 
     def current_page(self) -> int:
         return self.stack.currentIndex()

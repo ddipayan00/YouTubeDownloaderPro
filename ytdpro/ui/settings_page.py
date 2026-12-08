@@ -5,7 +5,6 @@ from __future__ import annotations
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -18,10 +17,10 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..core.engine import find_ffmpeg
-from ..core.formats import ALL_PRESETS
 from ..settings import MAX_PARALLEL, MIN_PARALLEL, THEME_MODES, Settings
 from . import theme
 from .common import Card, button
+from .quality import QualityCombo
 from .widgets import ColorSwatch, ResponsiveRow, SegmentedControl, ToggleSwitch
 
 THEME_LABELS = ("System", "Light", "Dark")
@@ -123,9 +122,8 @@ class SettingsPage(QWidget):
         card.add(setting_row("Download folder", "", folder))
         card.add(separator())
 
-        self.quality_combo = QComboBox()
-        self.quality_combo.addItems([p.label for p in ALL_PRESETS])
-        self.quality_combo.setMinimumWidth(200)
+        self.quality_combo = QualityCombo()
+        self.quality_combo.setMinimumWidth(220)
         self.quality_combo.currentTextChanged.connect(self._on_quality)
         card.add(setting_row("Default quality", "Pre-selected on the Video and Playlist pages.",
                              self.quality_combo))

@@ -49,6 +49,7 @@ class PlaylistModel(QAbstractTableModel):
             TaskStatus.FETCHING: QColor(palette.accent),
             TaskStatus.DOWNLOADING: QColor(palette.accent),
             TaskStatus.MERGING: QColor(palette.warning),
+            TaskStatus.PAUSED: QColor(palette.warning),
             TaskStatus.COMPLETED: QColor(palette.success),
             TaskStatus.FAILED: QColor(palette.danger),
             TaskStatus.CANCELLED: QColor(palette.text_faint),
@@ -249,6 +250,7 @@ class ProgressDelegate(QStyledItemDelegate):
             TaskStatus.FAILED: QColor(palette.danger),
             TaskStatus.CANCELLED: QColor(palette.text_faint),
             TaskStatus.MERGING: QColor(palette.warning),
+            TaskStatus.PAUSED: QColor(palette.warning),
         }
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:

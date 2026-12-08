@@ -14,6 +14,7 @@ class TaskStatus(Enum):
     FETCHING = "Fetching"
     DOWNLOADING = "Downloading"
     MERGING = "Merging"
+    PAUSED = "Paused"
     COMPLETED = "Completed"
     FAILED = "Failed"
     CANCELLED = "Cancelled"
@@ -24,7 +25,13 @@ class TaskStatus(Enum):
 
     @property
     def is_active(self) -> bool:
+        """Moving bytes or post-processing right now (a paused task is not)."""
         return self in (TaskStatus.FETCHING, TaskStatus.DOWNLOADING, TaskStatus.MERGING)
+
+    @property
+    def is_running(self) -> bool:
+        """Started and not finished: active, or paused part-way through."""
+        return self.is_active or self is TaskStatus.PAUSED
 
 
 @dataclass

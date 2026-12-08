@@ -1,0 +1,46 @@
+# Android app, built with Briefcase (https://briefcase.readthedocs.io).
+#
+#   cd mobile
+#   briefcase create android && briefcase build android     # debug build
+#   briefcase run android                                    # emulator/phone
+#
+# CI builds and signs the release APK; see .github/workflows/build.yml.
+
+[tool.briefcase]
+project_name = "youtube-downloader-pro"
+bundle = "com.ddipayan00"
+version = "1.0.1"
+url = "https://github.com/ddipayan00/YouTubeDownloaderPro"
+license = "MIT"
+license-files = ["LICENSE"]
+author = "Dipayan Das"
+
+[tool.briefcase.app.youtubedownloaderpro]
+formal_name = "YouTube Downloader Pro"
+description = "Download videos and audio on your phone."
+long_description = "Paste or share a link, pick a quality, and save the video or its audio."
+icon = "icons/youtubedownloaderpro"
+sources = ["src/youtubedownloaderpro"]
+requires = ["yt-dlp", "certifi"]
+test_sources = []
+
+[tool.briefcase.app.youtubedownloaderpro.android]
+requires = ["toga-android~=0.6.0"]
+base_theme = "Theme.Material3.DayNight"
+build_gradle_dependencies = [
+    "com.google.android.material:material:1.13.0",
+]
+# The flat colour behind the launcher icon's glyph and the splash screen;
+# tools/make_icons.py draws the icons for it.
+splash_background_color = "#6473fa"
+primary_color = "#4a5ee8"
+primary_color_dark = "#2f3fb8"
+accent_color = "#3d6bff"
+# Show up in the share sheet, so a link can be sent here from the YouTube app.
+android_manifest_activity_extra_content = """
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="text/plain" />
+</intent-filter>
+"""

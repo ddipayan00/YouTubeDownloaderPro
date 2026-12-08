@@ -65,6 +65,9 @@ def run_self_test(app: QApplication) -> int:
     return 0
 
 
+DESKTOP_ID = "youtube-downloader-pro"
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     configure_logging(verbose="--verbose" in argv)
@@ -77,6 +80,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName(APP)
     app.setOrganizationName(ORG)
     app.setApplicationDisplayName(APP)
+    # Matches the .desktop entry packaging/linux/install.sh creates, so Wayland
+    # docks and taskbars show the app's own icon instead of a generic one.
+    app.setDesktopFileName(DESKTOP_ID)
     # Fusion is the one style available on every platform, so the stylesheet
     # renders identically on Windows, macOS and Linux.
     app.setStyle("Fusion")
