@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -44,11 +45,15 @@ SOURCES: dict[tuple[str, str], tuple[str, ...]] = {
         "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
         "ffmpeg-master-latest-win64-gpl.zip",
     ),
+    # Static macOS builds by Martin Riedl; each redirect points at the latest release.
     ("Darwin", "x86_64"): (
-        "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip",
-        "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip",
+        "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip",
+        "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip",
     ),
-    ("Darwin", "arm64"): ("https://www.osxexperts.net/ffmpeg711arm.zip",),
+    ("Darwin", "arm64"): (
+        "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
+        "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip",
+    ),
 }
 
 
@@ -64,20 +69,31 @@ def platform_key() -> tuple[str, str]:
     return system, machine
 
 
-def download(url: str, target: Path, *, attempts: int = 3) -> None:
+def download(url: str, target: Path, *, attempts: int = 5) -> None:
     print(f"  downloading {url}")
     request = urllib.request.Request(url, headers={"User-Agent": "ytdpro-build"})
+    problem = "an empty response"
     for attempt in range(1, attempts + 1):
-        with urllib.request.urlopen(request, timeout=180) as response, target.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
-        size = target.stat().st_size
-        if size > 0:
-            print(f"  got {size / 1_048_576:.1f} MB")
-            return
+        try:
+            with (
+                urllib.request.urlopen(request, timeout=180) as response,
+                target.open("wb") as handle,
+            ):
+                shutil.copyfileobj(response, handle)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            # Mirrors and CI DNS both have bad moments (the macOS redirect sometimes
+            # answers 404 for a moment); a short wait usually fixes it.
+            problem = f"an error ({exc})"
+        else:
+            size = target.stat().st_size
+            if size > 0:
+                print(f"  got {size / 1_048_576:.1f} MB")
+                return
+            problem = "an empty response"
         if attempt < attempts:
-            print(f"  got an empty response, retrying ({attempt}/{attempts})...")
+            print(f"  got {problem}, retrying ({attempt}/{attempts})...")
             time.sleep(5 * attempt)
-    raise RuntimeError(f"{url} kept returning an empty response after {attempts} attempts.")
+    raise RuntimeError(f"{url} kept returning {problem} after {attempts} attempts.")
 
 
 def _wanted_name(member_name: str, is_windows: bool) -> str | None:
