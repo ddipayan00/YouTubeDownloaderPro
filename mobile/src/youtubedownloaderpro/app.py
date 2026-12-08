@@ -286,11 +286,12 @@ class YouTubeDownloaderPro(toga.App):
 
 
 def self_test(app: YouTubeDownloaderPro) -> None:
-    """Check the device-side pieces CI cannot check on a desktop; result to logcat.
+    """Check the device-side pieces no desktop test can; the result goes to logcat.
 
     Started with ``--self-test`` (CI passes it through Briefcase's
-    org.beeware.ARGV launch extra). Merges selftest/video.mp4 and
-    selftest/audio.m4a from the app's files folder if CI pushed them there.
+    org.beeware.ARGV launch extra): writes to the shared Download folder, then
+    merges the short H.264 and AAC clips shipped in ``selftest/`` with
+    MediaMuxer and checks the result has both tracks.
     """
     try:
         folder = bridge.downloads_dir()
@@ -298,22 +299,24 @@ def self_test(app: YouTubeDownloaderPro) -> None:
         probe.write_text("ok")
         probe.unlink()
         print(f"YTDPRO SELFTEST storage {folder}")
-        inputs = bridge.app_files_dir() / "selftest"
-        video, audio = inputs / "video.mp4", inputs / "audio.m4a"
-        if video.is_file() and audio.is_file():
-            out = Path(app.paths.cache) / "selftest-merged.mp4"
-            out.unlink(missing_ok=True)
-            started = time.monotonic()
-            bridge.merge(video, audio, out)
-            tracks = sorted(m.split("/")[0] for m in bridge.track_mimes(out))
-            if tracks != ["audio", "video"] or out.stat().st_size == 0:
-                raise RuntimeError(f"merged file has tracks {tracks}")
-            print(f"YTDPRO SELFTEST merge {out.stat().st_size} bytes "
-                  f"in {time.monotonic() - started:.2f}s")
-        else:
-            print("YTDPRO SELFTEST merge skipped (no inputs)")
+        from importlib.resources import as_file, files
+
+        clips = files(__package__) / "selftest"
+        out = Path(app.paths.cache) / "selftest-merged.mp4"
+        out.unlink(missing_ok=True)
+        started = time.monotonic()
+        with as_file(clips / "video.mp4") as video, as_file(clips / "audio.m4a") as audio:
+            bridge.merge(Path(video), Path(audio), out)
+        tracks = sorted(m.split("/")[0] for m in bridge.track_mimes(out))
+        if tracks != ["audio", "video"] or out.stat().st_size == 0:
+            raise RuntimeError(f"merged file has tracks {tracks}")
+        print(f"YTDPRO SELFTEST merge {out.stat().st_size} bytes "
+              f"in {time.monotonic() - started:.2f}s")
         print("YTDPRO SELFTEST OK")
     except Exception as exc:  # report, never crash the app
+        import traceback
+
+        traceback.print_exc()
         print(f"YTDPRO SELFTEST FAILED: {exc!r}")
 
 

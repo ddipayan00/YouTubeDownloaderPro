@@ -56,13 +56,6 @@ def friendly_path(path: Path) -> str:
     return text
 
 
-def app_files_dir() -> Path:
-    """The app's own folder in shared storage (Android/data/<app>/files)."""
-    if not ON_ANDROID:
-        return Path.home() / ".cache" / "youtube-downloader-pro"
-    return Path(str(_activity().getExternalFilesDir(None).getAbsolutePath()))
-
-
 def track_mimes(path: Path) -> list[str]:
     """The MIME type of every track in a media file, read the way players do."""
     extractor = jclass("android.media.MediaExtractor")()

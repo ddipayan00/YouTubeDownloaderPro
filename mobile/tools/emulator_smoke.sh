@@ -4,8 +4,8 @@
 #   mobile/tools/emulator_smoke.sh app.apk out-dir
 #
 # 1. Installs the APK and starts it with --self-test, which writes to shared
-#    storage and merges a short H.264 + AAC pair with MediaMuxer. Fails if the
-#    app does not report "YTDPRO SELFTEST OK" in logcat.
+#    storage and merges the short H.264 + AAC clips it ships with, using
+#    MediaMuxer. Fails if the app does not report "YTDPRO SELFTEST OK" in logcat.
 # 2. Shares a YouTube link into the app, as the YouTube app's share sheet does,
 #    then taps Download. YouTube often refuses data-centre IPs, so this part
 #    only records screenshots and logcat; it never fails the job.
@@ -40,15 +40,6 @@ PY
 echo "::group::Install"
 adb install -r "$APK"
 echo "::endgroup::"
-
-# Separate H.264 video and AAC audio streams, like YouTube serves.
-ffmpeg -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 \
-    -c:v libx264 -pix_fmt yuv420p "$OUT/video.mp4"
-ffmpeg -loglevel error -y -f lavfi -i sine=frequency=440 -t 3 -c:a aac "$OUT/audio.m4a"
-INPUTS=/sdcard/Android/data/$PKG/files/selftest
-adb shell mkdir -p "$INPUTS"
-adb push "$OUT/video.mp4" "$INPUTS/video.mp4" >/dev/null
-adb push "$OUT/audio.m4a" "$INPUTS/audio.m4a" >/dev/null
 
 echo "::group::Self-test"
 adb logcat -c
