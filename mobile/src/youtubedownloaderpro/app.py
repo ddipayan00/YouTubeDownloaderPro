@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import textwrap
 import threading
 import time
 import urllib.request
@@ -20,6 +21,12 @@ ACCENT = "#3d6bff"
 ACCENT_TEXT = "#ffffff"
 MUTED = "#8a93a3"
 UI_INTERVAL_S = 0.15
+# Android labels do not wrap on their own; break text to fit a narrow phone.
+WRAP = 34
+
+
+def wrap(text: str) -> str:
+    return "\n".join(textwrap.fill(line, WRAP) for line in text.splitlines() or [""])
 
 
 def _use_bundled_certificates() -> None:
@@ -49,17 +56,16 @@ class YouTubeDownloaderPro(toga.App):
         self.main_window.show()
 
     def on_running(self) -> None:
-        if "--self-test" in sys.argv:
+        if "--self-test" in sys.argv and not getattr(YouTubeDownloaderPro, "_tested", False):
+            YouTubeDownloaderPro._tested = True  # once per process
             threading.Thread(target=self_test, args=(self,), daemon=True).start()
         # Opened from the share sheet: the link is waiting in the launch intent.
         self._check_shared_link()
 
     # ------------------------------------------------------------- layout --
     def _build(self) -> toga.Box:
-        heading = toga.Label("YouTube Downloader Pro",
-                             style=Pack(font_size=22, font_weight="bold"))
-        hint = toga.Label("Paste a link, or share one here from the YouTube app.",
-                          style=Pack(color=MUTED, margin_top=2))
+        hint = toga.Label(wrap("Paste a link, or share one here from the YouTube app."),
+                          style=Pack(color=MUTED))
 
         self.url_input = toga.TextInput(placeholder="https://youtube.com/watch?v=…",
                                         on_confirm=self.fetch, style=Pack(flex=1))
@@ -102,13 +108,13 @@ class YouTubeDownloaderPro(toga.App):
                                        style=Pack(margin_top=10, display="none"))
 
         self.folder = bridge.downloads_dir()
-        where = toga.Label(f"Saved to {bridge.friendly_path(self.folder)}",
+        where = toga.Label(f"Saved to\n{bridge.friendly_path(self.folder)}",
                            style=Pack(color=MUTED, margin_top=18, font_size=12))
-        note = toga.Label("Videos are saved as MP4 (H.264), up to 1080p.",
-                          style=Pack(color=MUTED, margin_top=2, font_size=12))
+        note = toga.Label("Videos are MP4 (H.264), up to 1080p.",
+                          style=Pack(color=MUTED, margin_top=6, font_size=12))
 
         return toga.Box(
-            children=[heading, hint, url_row, self.preview, quality_box,
+            children=[hint, url_row, self.preview, quality_box,
                       self.download_button, controls_row, self.progress,
                       self.status_label, self.speed_label, self.open_button, where, note],
             style=Pack(direction="column", margin=20),
@@ -131,7 +137,7 @@ class YouTubeDownloaderPro(toga.App):
         bridge.keep_screen_on(busy)
 
     def _status(self, text: str, speed: str = "") -> None:
-        self.status_label.text = text
+        self.status_label.text = wrap(text)
         self.speed_label.text = speed
 
     def _check_shared_link(self, *_args) -> None:
@@ -159,7 +165,7 @@ class YouTubeDownloaderPro(toga.App):
         try:
             info = dl.fetch_info(url)
         except Exception as exc:
-            self._ui(self._fetch_failed, str(exc).removeprefix("ERROR: "))
+            self._ui(self._fetch_failed, dl.friendly_error(exc))
             return
         sizes = {q.key: dl.estimate_size(info, q) for q in dl.QUALITIES}
         self._ui(self._fetch_done, info, sizes)
@@ -183,7 +189,7 @@ class YouTubeDownloaderPro(toga.App):
         self.info = info
         self.fetch_button.enabled = True
         self.download_button.enabled = True
-        self.title_label.text = info.get("title") or "Untitled"
+        self.title_label.text = wrap(info.get("title") or "Untitled")
         bits = [info.get("uploader") or info.get("channel") or "",
                 dl.human_duration(info.get("duration") or 0)]
         self.meta_label.text = "  ·  ".join(b for b in bits if b)
@@ -234,7 +240,7 @@ class YouTubeDownloaderPro(toga.App):
             self._ui(self._finished, None, "Cancelled")
             return
         except Exception as exc:
-            self._ui(self._finished, None, f"Failed: {exc}")
+            self._ui(self._finished, None, f"Failed: {dl.friendly_error(exc)}")
             return
         bridge.add_to_media_library(path)
         self._ui(self._finished, path, "Saved")

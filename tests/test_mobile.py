@@ -95,3 +95,18 @@ class TestHelpers:
         with pytest.raises(dl.Cancelled):
             controls.checkpoint(on_paused=lambda: seen.append(1))
         assert seen == [1]
+
+
+class TestFriendlyErrors:
+    def test_bot_check(self):
+        msg = ("ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you’re not a bot. "
+               "This helps protect our community.")
+        assert dl.friendly_error(RuntimeError(msg)) == dl.BOT_CHECK_HINT
+
+    def test_strips_extractor_prefix_and_see_also(self):
+        msg = "ERROR: [youtube] abc: Something odd happened. See https://example.invalid"
+        assert dl.friendly_error(RuntimeError(msg)) == "Something odd happened"
+
+    def test_known_cases(self):
+        assert dl.friendly_error("ERROR: [youtube] x: Private video") == "This video is private."
+        assert "connection" in dl.friendly_error("Unable to download webpage: <urlopen error>")

@@ -129,3 +129,9 @@ class TestEstimate:
 
     def test_no_formats(self):
         assert formats.estimate({}, preset_by_label("720p (HD)")) == formats.PresetEstimate()
+
+
+def test_bot_check_is_explained():
+    msg = "ERROR: [youtube] id: Sign in to confirm you’re not a bot. Use --cookies"
+    assert engine.explain_error(msg, has_ffmpeg=True) == engine.BOT_CHECK_HINT
+    assert engine.explain_error("other", has_ffmpeg=True) == "other"

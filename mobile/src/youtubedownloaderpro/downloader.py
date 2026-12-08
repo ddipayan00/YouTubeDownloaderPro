@@ -319,6 +319,30 @@ def _clean_error(exc: Exception) -> str:
     return str(exc).removeprefix("ERROR: ").strip()
 
 
+BOT_CHECK_HINT = (
+    "YouTube wants this network to sign in before it serves videos. "
+    "Try again in a while, or switch between Wi-Fi and mobile data."
+)
+
+
+def friendly_error(exc: Exception | str) -> str:
+    """A short, plain explanation for the errors people actually hit."""
+    text = _clean_error(exc) if isinstance(exc, Exception) else str(exc)
+    lowered = text.lower()
+    if "confirm you" in lowered and "not a bot" in lowered:
+        return BOT_CHECK_HINT
+    if "private video" in lowered:
+        return "This video is private."
+    if "video unavailable" in lowered:
+        return "This video is unavailable."
+    if "unable to download webpage" in lowered or "getaddrinfo" in lowered:
+        return "No connection. Check your internet and try again."
+    # yt-dlp prefixes "[youtube] <id>: "; the rest is the useful part.
+    if text.startswith("[") and ": " in text:
+        text = text.split(": ", 1)[1]
+    return text.split(". See ")[0][:200]
+
+
 def _move(source: Path, target: Path) -> None:
     """Rename when possible; copy across filesystems (app cache -> shared storage)."""
     try:

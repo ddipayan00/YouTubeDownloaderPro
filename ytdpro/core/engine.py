@@ -41,10 +41,20 @@ FFMPEG_HINT = (
 )
 
 
+BOT_CHECK_HINT = (
+    "YouTube is asking this network to sign in before it serves videos (its "
+    "\"confirm you're not a bot\" check). Wait a while and try again, or try "
+    "another connection."
+)
+
+
 def explain_error(message: str, *, has_ffmpeg: bool) -> str:
-    """Replace yt-dlp's opaque format error with the real cause when we know it."""
+    """Replace yt-dlp's opaque errors with the real cause when we know it."""
     if not has_ffmpeg and "Requested format is not available" in message:
         return FFMPEG_HINT
+    lowered = message.lower()
+    if "confirm you" in lowered and "not a bot" in lowered:
+        return BOT_CHECK_HINT
     return message
 
 
@@ -164,7 +174,7 @@ def fetch_video_info(url: str, log_callback: LogCallback | None = None) -> dict:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:  # yt-dlp raises a wide range of error types
-        raise MetadataError(str(exc)) from exc
+        raise MetadataError(explain_error(str(exc), has_ffmpeg=True)) from exc
     if not info:
         raise MetadataError("No video information returned for this URL.")
     if info.get("_type") == "playlist":
@@ -192,7 +202,7 @@ def fetch_playlist(
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
-        raise MetadataError(str(exc)) from exc
+        raise MetadataError(explain_error(str(exc), has_ffmpeg=True)) from exc
 
     if not info:
         raise MetadataError("Nothing could be read from this URL.")
