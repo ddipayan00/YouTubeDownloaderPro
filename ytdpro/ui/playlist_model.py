@@ -46,12 +46,12 @@ class PlaylistModel(QAbstractTableModel):
     def set_palette(self, palette: Palette) -> None:
         self._status_colors = {
             TaskStatus.QUEUED: QColor(palette.text_muted),
-            TaskStatus.FETCHING: QColor(palette.warning),
-            TaskStatus.DOWNLOADING: QColor(palette.text),
+            TaskStatus.FETCHING: QColor(palette.accent),
+            TaskStatus.DOWNLOADING: QColor(palette.accent),
             TaskStatus.MERGING: QColor(palette.warning),
             TaskStatus.COMPLETED: QColor(palette.success),
             TaskStatus.FAILED: QColor(palette.danger),
-            TaskStatus.CANCELLED: QColor(palette.text_muted),
+            TaskStatus.CANCELLED: QColor(palette.text_faint),
         }
         if self._tasks:
             self.dataChanged.emit(
@@ -91,10 +91,14 @@ class PlaylistModel(QAbstractTableModel):
         return sum(1 for t in self._tasks if t.status is status)
 
     def set_all_selected(self, selected: bool) -> None:
-        if not self._tasks:
-            return
         for task in self._tasks:
             task.selected = selected
+        self.refresh_checks()
+
+    def refresh_checks(self) -> None:
+        """Repaint the tick column after tasks' ``selected`` flags changed directly."""
+        if not self._tasks:
+            return
         self.dataChanged.emit(
             self.index(0, COL_CHECK),
             self.index(self.rowCount() - 1, COL_CHECK),
@@ -133,9 +137,11 @@ class PlaylistModel(QAbstractTableModel):
             task.progress.eta = 0
         self._emit_row(row)
 
-    def reset_pending(self) -> None:
-        """Put unfinished tasks back to Queued before a new run."""
+    def reset_pending(self, only: set[int] | None = None) -> None:
+        """Put unfinished tasks (optionally just the ids in ``only``) back to Queued."""
         for row, task in enumerate(self._tasks):
+            if only is not None and task.task_id not in only:
+                continue
             if task.status is not TaskStatus.COMPLETED:
                 task.status = TaskStatus.QUEUED
                 task.error = ""
@@ -224,14 +230,26 @@ class PlaylistModel(QAbstractTableModel):
 
 
 class ProgressDelegate(QStyledItemDelegate):
-    """Paints the Progress column as a slim rounded bar with a percentage."""
+    """Paints the Progress column as a slim rounded bar with a percentage.
+
+    Colours are resolved once per theme change, not once per cell per repaint.
+    """
 
     def __init__(self, palette: Palette, parent=None) -> None:
         super().__init__(parent)
-        self._palette = palette
+        self.set_palette(palette)
 
     def set_palette(self, palette: Palette) -> None:
         self._palette = palette
+        self._colors = {
+            "track": QColor(palette.track),
+            "text": QColor(palette.text_muted),
+            None: QColor(palette.accent),
+            TaskStatus.COMPLETED: QColor(palette.success),
+            TaskStatus.FAILED: QColor(palette.danger),
+            TaskStatus.CANCELLED: QColor(palette.text_faint),
+            TaskStatus.MERGING: QColor(palette.warning),
+        }
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         percent = index.data(PROGRESS_ROLE)
@@ -240,24 +258,27 @@ class ProgressDelegate(QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        p = self._palette
-        fill_color = QColor(p.accent)
+        # Let the base class draw the row background/selection, then our bar on top.
+        option_copy = QStyleOptionViewItem(option)
+        self.initStyleOption(option_copy, index)
+        option_copy.text = ""
+        style = option.widget.style() if option.widget else None
+        if style is not None:
+            from PySide6.QtWidgets import QStyle
+
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option_copy, painter,
+                              option.widget)
+
+        fill_color = self._colors.get(status, self._colors[None])
         if status is TaskStatus.COMPLETED:
-            fill_color = QColor(p.success)
             percent = 100.0
-        elif status is TaskStatus.FAILED:
-            fill_color = QColor(p.danger)
-        elif status is TaskStatus.CANCELLED:
-            fill_color = QColor(p.text_muted)
-        elif status is TaskStatus.MERGING:
-            fill_color = QColor(p.warning)
 
         rect = option.rect.adjusted(8, 0, -8, 0)
-        bar_height = 8
+        bar_height = 6
         bar = QRectF(
             rect.left(),
             rect.center().y() - bar_height / 2 + 1,
-            max(rect.width() - 46, 10),
+            max(rect.width() - 44, 10),
             bar_height,
         )
 
@@ -265,17 +286,17 @@ class ProgressDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(Qt.PenStyle.NoPen)
 
-        painter.setBrush(QColor(p.track))
-        painter.drawRoundedRect(bar, 4, 4)
+        painter.setBrush(self._colors["track"])
+        painter.drawRoundedRect(bar, 3, 3)
 
         ratio = max(0.0, min(float(percent), 100.0)) / 100.0
         if ratio > 0:
             filled = QRectF(bar)
-            filled.setWidth(bar.width() * ratio)
+            filled.setWidth(max(bar_height, bar.width() * ratio))
             painter.setBrush(fill_color)
-            painter.drawRoundedRect(filled, 4, 4)
+            painter.drawRoundedRect(filled, 3, 3)
 
-        painter.setPen(QColor(p.text_muted))
+        painter.setPen(self._colors["text"])
         text_rect = option.rect.adjusted(int(bar.width()) + 12, 0, -6, 0)
         painter.drawText(
             text_rect,

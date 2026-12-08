@@ -1,29 +1,25 @@
-"""The 'Single Video' tab: fetch metadata, pick a quality, download one video."""
+"""The Video page: fetch metadata, pick a quality, download one video."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThreadPool, QUrl, Signal, Slot
+from PySide6.QtCore import QThreadPool, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
-    QFileDialog,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.formats import ALL_PRESETS, preset_by_label
+from ..core.history import HistoryEntry
 from ..core.tasks import (
     DownloadTask,
     Progress,
@@ -34,9 +30,11 @@ from ..core.tasks import (
 )
 from ..core.workers import DownloadPool, DownloadWorker, VideoInfoWorker
 from ..settings import Settings
-from .common import Card, StatRow, elide, field_label, looks_like_url
+from .common import Card, StatRow, button, elide, looks_like_url
+from .effects import AnimatedProgressBar, ToastSpec, fade_in
+from .widgets import ResponsiveRow, RoundedImage
 
-THUMB_W, THUMB_H = 168, 94
+THUMB_W, THUMB_H = 192, 108
 
 
 class SingleVideoTab(QWidget):
@@ -45,6 +43,8 @@ class SingleVideoTab(QWidget):
     log_message = Signal(str)
     busy_changed = Signal(bool)
     status_message = Signal(str)
+    toast = Signal(object)  # ToastSpec
+    download_completed = Signal(object)  # HistoryEntry
 
     def __init__(self, settings: Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -55,6 +55,8 @@ class SingleVideoTab(QWidget):
         self._task: DownloadTask | None = None
         self._worker: DownloadWorker | None = None
         self._info_worker: VideoInfoWorker | None = None
+        self._info: dict = {}
+        self._running = False
 
         self._build_ui()
         self._set_running(False)
@@ -73,20 +75,22 @@ class SingleVideoTab(QWidget):
         outer.addStretch(1)
 
     def _build_url_card(self) -> Card:
-        card = Card("Video URL")
+        card = Card("Video link", subtitle="Paste a link, or drop one anywhere on the window.")
         row = QHBoxLayout()
         row.setSpacing(8)
 
         self.url_edit = QLineEdit()
+        self.url_edit.setObjectName("UrlField")
         self.url_edit.setPlaceholderText("https://www.youtube.com/watch?v=…")
         self.url_edit.setClearButtonEnabled(True)
+        self.url_edit.setMinimumWidth(60)
         self.url_edit.returnPressed.connect(self.fetch_info)
 
-        self.paste_button = QPushButton("Paste")
-        self.paste_button.setToolTip("Paste a URL from the clipboard")
+        self.paste_button = button(icon="paste", kind="IconButton",
+                                   tooltip="Paste a link from the clipboard")
         self.paste_button.clicked.connect(self._paste)
 
-        self.fetch_button = QPushButton("Fetch info")
+        self.fetch_button = button("Fetch", icon="search")
         self.fetch_button.clicked.connect(self.fetch_info)
 
         row.addWidget(self.url_edit, 1)
@@ -95,86 +99,81 @@ class SingleVideoTab(QWidget):
         card.add_layout(row)
         return card
 
-    def _build_preview_card(self) -> QFrame:
+    def _build_preview_card(self) -> Card:
         self.preview_card = Card()
         self.preview_card.setVisible(False)
 
-        row = QHBoxLayout()
-        row.setSpacing(14)
+        self.preview_row = ResponsiveRow(spacing=16, min_breakpoint=430)
+        self.thumbnail = RoundedImage(THUMB_W, THUMB_H, radius=12)
 
-        self.thumbnail = QLabel()
-        self.thumbnail.setFixedSize(THUMB_W, THUMB_H)
-        self.thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumbnail.setStyleSheet("border-radius: 8px;")
-
-        details = QVBoxLayout()
-        details.setSpacing(4)
+        details = QWidget()
+        col = QVBoxLayout(details)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(6)
         self.video_title = QLabel()
         self.video_title.setObjectName("VideoTitle")
         self.video_title.setWordWrap(True)
+        self.video_title.setMinimumWidth(10)
         self.video_meta = QLabel()
         self.video_meta.setObjectName("Muted")
-        details.addWidget(self.video_title)
-        details.addWidget(self.video_meta)
-        details.addStretch(1)
+        self.video_meta.setWordWrap(True)
+        col.addWidget(self.video_title)
+        col.addWidget(self.video_meta)
+        col.addStretch(1)
+        details.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        details.setMinimumWidth(10)
 
-        row.addWidget(self.thumbnail)
-        row.addLayout(details, 1)
-        self.preview_card.add_layout(row)
+        self.preview_row.add(self.thumbnail)
+        self.preview_row.add(details, 1)
+        self.preview_card.add(self.preview_row)
         return self.preview_card
 
     def _build_download_card(self) -> Card:
         card = Card("Download")
 
-        options = QHBoxLayout()
-        options.setSpacing(10)
-
+        options = ResponsiveRow(spacing=12)
         self.quality_combo = QComboBox()
         self.quality_combo.addItems([p.label for p in ALL_PRESETS])
         self.quality_combo.setCurrentText(self._settings.quality)
         self.quality_combo.currentTextChanged.connect(self._on_quality_changed)
-        self.quality_combo.setMinimumWidth(180)
+        self.quality_combo.setMinimumWidth(190)
 
+        folder = QWidget()
+        folder_row = QHBoxLayout(folder)
+        folder_row.setContentsMargins(0, 0, 0, 0)
+        folder_row.setSpacing(8)
         self.path_edit = QLineEdit(self._settings.download_dir)
         self.path_edit.setObjectName("PathField")
         self.path_edit.setReadOnly(True)
-        self.path_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-        self.browse_button = QPushButton("Browse…")
+        self.path_edit.setMinimumWidth(60)
+        self.browse_button = button(icon="folder", kind="IconButton",
+                                    tooltip="Choose download folder")
         self.browse_button.clicked.connect(self._choose_folder)
+        folder_row.addWidget(self.path_edit, 1)
+        folder_row.addWidget(self.browse_button)
 
-        options.addWidget(field_label("Quality"))
-        options.addWidget(self.quality_combo)
-        options.addSpacing(12)
-        options.addWidget(field_label("Save to"))
-        options.addWidget(self.path_edit, 1)
-        options.addWidget(self.browse_button)
-        card.add_layout(options)
+        options.add_field("Quality", self.quality_combo)
+        options.add_field("Save to", folder, 1)
+        card.add(options)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.download_button = QPushButton("Download")
-        self.download_button.setObjectName("Primary")
-        self.download_button.setMinimumWidth(140)
+        actions = ResponsiveRow(spacing=8, min_breakpoint=360)
+        self.download_button = button("Download", icon="download", kind="Primary")
+        self.download_button.setMinimumWidth(150)
         self.download_button.clicked.connect(self.start_download)
 
-        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button = button("Cancel", icon="stop")
         self.cancel_button.clicked.connect(self.cancel_download)
 
-        self.open_folder_button = QPushButton("Open folder")
-        self.open_folder_button.setObjectName("Ghost")
+        self.open_folder_button = button("Open folder", icon="open", kind="Ghost")
         self.open_folder_button.clicked.connect(self._open_folder)
 
-        actions.addWidget(self.download_button)
-        actions.addWidget(self.cancel_button)
-        actions.addStretch(1)
-        actions.addWidget(self.open_folder_button)
-        card.add_layout(actions)
+        actions.add(self.download_button)
+        actions.add(self.cancel_button)
+        actions.add_stretch(1)
+        actions.add(self.open_folder_button)
+        card.add(actions)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
+        self.progress_bar = AnimatedProgressBar()
         card.add(self.progress_bar)
 
         self.stats = StatRow(("Status", "Size", "Speed", "ETA"))
@@ -192,7 +191,13 @@ class SingleVideoTab(QWidget):
     def _on_quality_changed(self, label: str) -> None:
         self._settings.quality = label
 
+    def set_quality(self, label: str) -> None:
+        if not self._running:
+            self.quality_combo.setCurrentText(label)
+
     def _choose_folder(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+
         folder = QFileDialog.getExistingDirectory(
             self, "Choose download folder", self.path_edit.text()
         )
@@ -204,11 +209,16 @@ class SingleVideoTab(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.path_edit.text()))
 
     def set_download_dir(self, folder: str) -> None:
-        # The two tabs mirror each other; bail out early or they ping-pong.
+        # The pages mirror each other; bail out early or they ping-pong.
         if folder and folder != self.path_edit.text():
             self.path_edit.setText(folder)
 
+    @property
+    def is_busy(self) -> bool:
+        return self._running
+
     def _set_running(self, running: bool) -> None:
+        self._running = running
         self.download_button.setEnabled(not running)
         self.cancel_button.setEnabled(running)
         self.fetch_button.setEnabled(not running)
@@ -217,17 +227,29 @@ class SingleVideoTab(QWidget):
         self.browse_button.setEnabled(not running)
         self.busy_changed.emit(running)
 
+    def _warn(self, title: str, message: str) -> None:
+        self.toast.emit(ToastSpec("warning", title, message))
+
     def _validated_url(self) -> str | None:
         url = self.url_edit.text().strip()
         if not url:
-            QMessageBox.warning(self, "No URL", "Paste a YouTube video URL first.")
+            self._warn("No link yet", "Paste a YouTube video link first.")
+            self.url_edit.setFocus()
             return None
         if not looks_like_url(url):
-            QMessageBox.warning(
-                self, "Invalid URL", "That does not look like a link. It should start with http."
-            )
+            self._warn("That isn't a link", "It should start with http:// or https://.")
+            self.url_edit.setFocus()
             return None
         return url
+
+    def open_url(self, url: str, fetch: bool = True) -> None:
+        """Load a link from elsewhere (drag-and-drop, clipboard) and fetch it."""
+        if self._running:
+            self._warn("A download is running", "Finish or cancel it before loading a new link.")
+            return
+        self.url_edit.setText(url)
+        if fetch:
+            self.fetch_info()
 
     # ------------------------------------------------------------------
     # metadata
@@ -238,8 +260,11 @@ class SingleVideoTab(QWidget):
         if not url:
             return
         self.fetch_button.setEnabled(False)
+        self.fetch_button.setText("Fetching…")
         self.status_message.emit("Fetching video information…")
         self.stats.set("status", "Fetching")
+        self.progress_bar.set_tone("accent")
+        self.progress_bar.set_busy(True)
 
         worker = VideoInfoWorker(url)
         worker.signals.ready.connect(self._on_info_ready)
@@ -248,10 +273,17 @@ class SingleVideoTab(QWidget):
         self._info_worker = worker
         self._meta_pool.start(worker)
 
+    def _fetch_done(self) -> None:
+        self.fetch_button.setText("Fetch")
+        self.fetch_button.setEnabled(not self._running)
+        if not self._running:
+            self.progress_bar.set_busy(False)
+
     @Slot(object)
     def _on_info_ready(self, info: dict) -> None:
-        self.fetch_button.setEnabled(True)
-        self.video_title.setText(elide(info.get("title", "Untitled"), 90))
+        self._fetch_done()
+        self._info = info
+        self.video_title.setText(elide(info.get("title", "Untitled"), 120))
         pieces = [
             info.get("uploader") or info.get("channel") or "",
             format_duration(info.get("duration") or 0),
@@ -259,25 +291,27 @@ class SingleVideoTab(QWidget):
         views = info.get("view_count")
         if views:
             pieces.append(f"{views:,} views")
-        self.video_meta.setText("  •  ".join(p for p in pieces if p and p != "—"))
+        self.video_meta.setText("  ·  ".join(p for p in pieces if p and p != "—"))
+        first_show = not self.preview_card.isVisible()
         self.preview_card.setVisible(True)
+        if first_show:
+            fade_in(self.preview_card, 260)
         self.stats.set("status", "Ready")
         self.status_message.emit("Video information loaded.")
         self.log_message.emit(f"Resolved: {info.get('title', '')}")
 
+        self.thumbnail.clear()
         thumbnail = info.get("thumbnail")
         if thumbnail:
             self._load_thumbnail(thumbnail)
-        else:
-            self.thumbnail.clear()
 
     @Slot(str)
     def _on_info_failed(self, error: str) -> None:
-        self.fetch_button.setEnabled(True)
+        self._fetch_done()
         self.stats.set("status", "—")
-        self.status_message.emit("Could not read that URL.")
+        self.status_message.emit("Could not read that link.")
         self.log_message.emit(f"Metadata error: {error}")
-        QMessageBox.critical(self, "Could not read that URL", error)
+        self.toast.emit(ToastSpec("error", "Could not read that link", elide(error, 220)))
 
     def _load_thumbnail(self, url: str) -> None:
         reply = self._network.get(QNetworkRequest(QUrl(url)))
@@ -287,14 +321,7 @@ class SingleVideoTab(QWidget):
             reply.deleteLater()
             pixmap = QPixmap()
             if pixmap.loadFromData(data):
-                self.thumbnail.setPixmap(
-                    pixmap.scaled(
-                        THUMB_W,
-                        THUMB_H,
-                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+                self.thumbnail.set_pixmap(pixmap)
 
         reply.finished.connect(done)
 
@@ -306,14 +333,17 @@ class SingleVideoTab(QWidget):
         url = self._validated_url()
         if not url:
             return
-        destination = Path(self.path_edit.text())
         if not self.path_edit.text():
-            QMessageBox.warning(self, "No folder", "Choose where to save the download.")
+            self._warn("No folder", "Choose where to save the download.")
             return
+        destination = Path(self.path_edit.text())
 
         preset = preset_by_label(self.quality_combo.currentText())
-        self._task = DownloadTask(url=url, title=self.video_title.text())
-        worker = DownloadWorker(self._task, destination, preset)
+        title = self._info.get("title", "") if self._info else ""
+        self._task = DownloadTask(url=url, title=title)
+        worker = DownloadWorker(
+            self._task, destination, preset, extras=self._settings.download_extras()
+        )
         worker.signals.started.connect(lambda _: self.stats.set("status", "Starting"))
         worker.signals.progress.connect(self._on_progress)
         worker.signals.finished.connect(self._on_finished)
@@ -322,7 +352,9 @@ class SingleVideoTab(QWidget):
         worker.signals.message.connect(lambda _tid, line: self.log_message.emit(line))
         self._worker = worker
 
-        self.progress_bar.setValue(0)
+        self.progress_bar.set_tone("accent")
+        self.progress_bar.set_percent(0, animate=False)
+        self.progress_bar.set_busy(True)
         self.stats.reset()
         self._set_running(True)
         self.status_message.emit(f"Downloading at {preset.label}…")
@@ -339,51 +371,87 @@ class SingleVideoTab(QWidget):
     @Slot(int, object)
     def _on_progress(self, _task_id: int, progress: Progress) -> None:
         if progress.status is TaskStatus.MERGING:
-            self.progress_bar.setValue(100)
-            self.stats.set("status", "Merging")
+            self.progress_bar.set_percent(100)
+            self.progress_bar.set_tone("warning")
+            self.progress_bar.set_busy(True)
+            self.stats.set("status", "Finishing up")
             self.stats.set("speed", "—")
             self.stats.set("eta", "—")
             return
         if progress.status is TaskStatus.FETCHING:
-            self.stats.set("status", "Fetching")
+            self.stats.set("status", "Preparing")
             return
-        self.progress_bar.setValue(int(progress.percent))
-        label = "Downloading"
+        # Live streams and some formats report no total: sweep instead of sitting at 0%.
+        self.progress_bar.set_busy(not progress.total_bytes)
+        self.progress_bar.set_tone("accent")
+        self.progress_bar.set_percent(progress.percent)
+        label = f"{progress.percent:.0f}%"
         if progress.format_note:
-            label = f"Downloading · {progress.format_note}"
+            label = f"{label} · {progress.format_note}"
         self.stats.set("status", label)
         self.stats.set("size", format_bytes(progress.total_bytes))
         self.stats.set("speed", format_speed(progress.speed))
         self.stats.set("eta", format_duration(progress.eta))
+        if self._task is not None:
+            self._task.progress = progress
+
+    def _finish_bar(self, tone: str, percent: float | None = None) -> None:
+        self.progress_bar.set_busy(False)
+        self.progress_bar.set_tone(tone)
+        if percent is not None:
+            self.progress_bar.set_percent(percent)
 
     @Slot(int, str)
     def _on_finished(self, task_id: int, path: str) -> None:
         self._pool.release(task_id)
-        self.progress_bar.setValue(100)
+        self._finish_bar("success", 100)
         self.stats.set("status", "Completed")
         self.stats.set("speed", "—")
         self.stats.set("eta", "—")
         self._set_running(False)
+        target = path or self.path_edit.text()
         name = Path(path).name if path else "the video"
         self.status_message.emit(f"Saved {name}")
         self.log_message.emit(f"Completed: {path}")
-        QMessageBox.information(
-            self, "Download complete", f"Saved to:\n{path or self.path_edit.text()}"
+
+        task = self._task
+        size = task.progress.total_bytes if task else 0
+        if path and Path(path).is_file():
+            size = Path(path).stat().st_size
+        self.download_completed.emit(
+            HistoryEntry(
+                title=(task.title if task and task.title else Path(path).stem if path else ""),
+                url=task.url if task else self.url_edit.text().strip(),
+                path=path,
+                quality=self.quality_combo.currentText(),
+                size_bytes=size,
+            )
+        )
+        folder = str(Path(target).parent) if path else target
+        self.toast.emit(
+            ToastSpec(
+                "success",
+                "Download complete",
+                elide(name, 90),
+                action_text="Show in folder",
+                action=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)),
+            )
         )
 
     @Slot(int, str)
     def _on_failed(self, task_id: int, error: str) -> None:
         self._pool.release(task_id)
+        self._finish_bar("danger")
         self.stats.set("status", "Failed")
         self._set_running(False)
         self.status_message.emit("Download failed.")
         self.log_message.emit(f"Failed: {error}")
-        QMessageBox.critical(self, "Download failed", error)
+        self.toast.emit(ToastSpec("error", "Download failed", elide(error, 220)))
 
     @Slot(int)
     def _on_cancelled(self, task_id: int) -> None:
         self._pool.release(task_id)
-        self.progress_bar.setValue(0)
+        self._finish_bar("accent", 0)
         self.stats.set("status", "Cancelled")
         self._set_running(False)
         self.status_message.emit("Download cancelled.")

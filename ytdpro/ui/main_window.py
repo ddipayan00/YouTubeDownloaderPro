@@ -1,11 +1,11 @@
-"""Application shell: header, tabs, activity log and status bar."""
+"""Application shell: backdrop, sidebar, animated pages, activity drawer, toasts."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import QSize, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtCore import QEasingCurve, QEvent, QSize, QTimer, QVariantAnimation, Slot
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,150 +14,352 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
-    QTabWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.engine import find_ffmpeg
-from ..settings import Settings
+from ..core.history import HistoryEntry, HistoryStore
+from ..settings import Settings, app_data_dir
+from . import icons, theme
+from .common import ScrollPage, classify_url, elide, is_youtube_url
+from .effects import FadeStack, GlassBackdrop, ToastHost, ToastSpec
+from .history_page import HistoryPage
 from .playlist_tab import PlaylistTab
+from .settings_page import SettingsPage
+from .sidebar import Sidebar
 from .single_tab import SingleVideoTab
-from .theme import apply_qt_palette, palette_for, stylesheet
 
 LOG_LIMIT = 2000
+LOG_HEIGHT = 170
+COMPACT_BELOW = 860
+APP_NAME = "YouTube Downloader Pro"
+
+PAGES = (
+    ("Video", "video", "Download one video in the quality you want."),
+    ("Playlist", "playlist", "Queue a whole playlist and download several videos at once."),
+    ("History", "history", "Everything you have downloaded, in one place."),
+    ("Settings", "settings", "Appearance, download defaults and behaviour."),
+)
+PAGE_VIDEO, PAGE_PLAYLIST, PAGE_HISTORY, PAGE_SETTINGS = range(4)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, history: HistoryStore | None = None) -> None:
         super().__init__()
         self._settings = settings
-        self._palette = palette_for(settings.theme)
         self._busy_tabs: set[str] = set()
+        self._last_clipboard = ""
+        self._has_ffmpeg = find_ffmpeg() is not None
+        self._history = history or HistoryStore(app_data_dir() / "history.json")
 
-        self.setWindowTitle("YouTube Downloader Pro")
-        self.setMinimumSize(QSize(940, 660))
+        self._palette = theme.resolve(settings.theme_mode, settings.accent)
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, self._palette)
+
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(QSize(560, 520))
+        self.setAcceptDrops(True)
 
         self.single_tab = SingleVideoTab(settings, self)
         self.playlist_tab = PlaylistTab(settings, self._palette, self)
+        self.history_page = HistoryPage(self._history, self)
+        self.settings_page = SettingsPage(settings, self)
 
         self._build_ui()
-        self._connect_tabs()
-        self._apply_theme()
+        self._build_tray()
+        self._connect_pages()
+        self._build_shortcuts()
+        self._on_theme_applied()
         self._restore_geometry()
-        self._check_ffmpeg()
+        self._report_ffmpeg()
+
+        hints = QGuiApplication.styleHints()
+        if hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(lambda _s: self._follow_system())
 
     # ------------------------------------------------------------------
     # construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        self.backdrop = GlassBackdrop()
+        root = QHBoxLayout(self.backdrop)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(14)
 
-        layout.addWidget(self._build_header())
+        self.sidebar = Sidebar(APP_NAME)
+        for label, icon_name, _sub in PAGES:
+            self.sidebar.add_item(label, icon_name)
+        root.addWidget(self.sidebar)
 
-        body = QWidget()
-        body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(18, 16, 18, 12)
-        body_layout.setSpacing(12)
+        column = QWidget()
+        column.setObjectName("Transparent")
+        col = QVBoxLayout(column)
+        col.setContentsMargins(4, 2, 0, 0)
+        col.setSpacing(10)
 
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self.single_tab, "Single Video")
-        self.tabs.addTab(self.playlist_tab, "Playlist")
-        body_layout.addWidget(self.tabs, 1)
+        header = QWidget()
+        header.setObjectName("Transparent")
+        head = QVBoxLayout(header)
+        head.setContentsMargins(4, 4, 4, 2)
+        head.setSpacing(2)
+        self.page_title = QLabel()
+        self.page_title.setObjectName("PageTitle")
+        self.page_subtitle = QLabel()
+        self.page_subtitle.setObjectName("PageSubtitle")
+        self.page_subtitle.setMinimumWidth(10)
+        head.addWidget(self.page_title)
+        head.addWidget(self.page_subtitle)
+        col.addWidget(header)
 
-        body_layout.addWidget(self._build_log_panel())
-        layout.addWidget(body, 1)
+        self.stack = FadeStack()
+        for page in (self.single_tab, self.playlist_tab, self.history_page, self.settings_page):
+            holder = QWidget()
+            lay = QVBoxLayout(holder)
+            lay.setContentsMargins(0, 0, 6, 4)  # keep cards clear of the scrollbar
+            lay.addWidget(page)
+            self.stack.addWidget(ScrollPage(holder))
+        col.addWidget(self.stack, 1)
 
-        self.setCentralWidget(central)
-        self.ffmpeg_label = QLabel()
-        self.statusBar().addPermanentWidget(self.ffmpeg_label)
-        self.statusBar().showMessage("Ready")
+        col.addWidget(self._build_log_panel())
+        col.addWidget(self._build_footer())
+        root.addWidget(column, 1)
 
-        self._build_shortcuts()
-
-    def _build_header(self) -> QFrame:
-        header = QFrame()
-        header.setObjectName("HeaderBar")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(18, 12, 18, 12)
-        layout.setSpacing(10)
-
-        mark = QLabel("▶")
-        mark.setObjectName("Brand")
-
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        title = QLabel("YouTube Downloader Pro")
-        title.setObjectName("AppTitle")
-        subtitle = QLabel("Single videos and whole playlists, downloaded in parallel")
-        subtitle.setObjectName("AppSubtitle")
-        titles.addWidget(title)
-        titles.addWidget(subtitle)
-
-        self.theme_button = QPushButton()
-        self.theme_button.setObjectName("Ghost")
-        self.theme_button.setToolTip("Switch between the light and dark theme")
-        self.theme_button.clicked.connect(self.toggle_theme)
-
-        self.log_button = QPushButton("Activity log")
-        self.log_button.setObjectName("Ghost")
-        self.log_button.setCheckable(True)
-        self.log_button.toggled.connect(self._toggle_log)
-
-        layout.addWidget(mark)
-        layout.addLayout(titles)
-        layout.addStretch(1)
-        layout.addWidget(self.log_button)
-        layout.addWidget(self.theme_button)
-        return header
+        self.setCentralWidget(self.backdrop)
+        self.toasts = ToastHost(self.backdrop)
+        self._show_page(PAGE_VIDEO, animate=False)
 
     def _build_log_panel(self) -> QPlainTextEdit:
         self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("Log")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(LOG_LIMIT)
-        self.log_view.setMinimumHeight(90)
-        self.log_view.setMaximumHeight(150)
+        self.log_view.setMaximumHeight(0)
         self.log_view.setVisible(False)
         self.log_view.setPlaceholderText("Download activity appears here.")
+        self._log_anim = QVariantAnimation(self)
+        self._log_anim.setDuration(240)
+        self._log_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._log_anim.valueChanged.connect(lambda h: self.log_view.setMaximumHeight(int(h)))
+        self._log_anim.finished.connect(self._log_anim_done)
         return self.log_view
 
+    def _build_footer(self) -> QWidget:
+        footer = QWidget()
+        footer.setObjectName("Transparent")
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(6, 0, 2, 0)
+        row.setSpacing(8)
+        self.status_label = QLabel("Ready")
+        self.status_label.setObjectName("Faint")
+        self.status_label.setMinimumWidth(10)
+
+        self.ffmpeg_chip = QFrame()
+        self.ffmpeg_chip.setObjectName("Chip")
+        chip = QHBoxLayout(self.ffmpeg_chip)
+        chip.setContentsMargins(9, 3, 10, 3)
+        chip.setSpacing(6)
+        self.ffmpeg_dot = QLabel("●")
+        self.ffmpeg_label = QLabel()
+        self.ffmpeg_label.setObjectName("ChipText")
+        chip.addWidget(self.ffmpeg_dot)
+        chip.addWidget(self.ffmpeg_label)
+
+        row.addWidget(self.status_label, 1)
+        row.addWidget(self.ffmpeg_chip)
+        return footer
+
+    def _build_tray(self) -> None:
+        self.tray: QSystemTrayIcon | None = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self)
+            self.tray.setToolTip(APP_NAME)
+            self.tray.activated.connect(lambda _reason: self._bring_to_front())
+
     def _build_shortcuts(self) -> None:
-        for key, slot in (
-            (QKeySequence("Ctrl+L"), lambda: self.log_button.toggle()),
-            (QKeySequence("Ctrl+D"), lambda: self.tabs.setCurrentIndex(0)),
-            (QKeySequence("Ctrl+P"), lambda: self.tabs.setCurrentIndex(1)),
+        bindings = [
+            (QKeySequence("Ctrl+L"), lambda: self.sidebar.log_button.toggle()),
             (QKeySequence("Ctrl+T"), self.toggle_theme),
             (QKeySequence("Ctrl+Q"), self.close),
-        ):
+            (QKeySequence("Ctrl+,"), lambda: self.sidebar.set_current(PAGE_SETTINGS)),
+            # Older muscle memory: Ctrl+D video, Ctrl+P playlist.
+            (QKeySequence("Ctrl+D"), lambda: self.sidebar.set_current(PAGE_VIDEO)),
+            (QKeySequence("Ctrl+P"), lambda: self.sidebar.set_current(PAGE_PLAYLIST)),
+        ]
+        for i in range(len(PAGES)):
+            bindings.append(
+                (QKeySequence(f"Ctrl+{i + 1}"), lambda i=i: self.sidebar.set_current(i))
+            )
+        for key, slot in bindings:
             action = QAction(self)
             action.setShortcut(key)
             action.triggered.connect(slot)
             self.addAction(action)
 
-    def _connect_tabs(self) -> None:
-        for name, tab in (("single", self.single_tab), ("playlist", self.playlist_tab)):
+    def _connect_pages(self) -> None:
+        self.sidebar.current_changed.connect(self._show_page)
+        self.sidebar.log_toggled.connect(self._toggle_log)
+        self.sidebar.theme_clicked.connect(self.toggle_theme)
+
+        for name, index, tab in (("single", PAGE_VIDEO, self.single_tab),
+                                 ("playlist", PAGE_PLAYLIST, self.playlist_tab)):
             tab.log_message.connect(self.append_log)
-            tab.status_message.connect(self.statusBar().showMessage)
+            tab.status_message.connect(self.set_status)
+            tab.toast.connect(self.notify)
+            tab.download_completed.connect(self._record_download)
             tab.busy_changed.connect(
-                lambda busy, name=name: self._set_tab_busy(name, busy)
+                lambda busy, name=name, index=index: self._set_tab_busy(name, index, busy)
             )
-        # Keep the chosen folder consistent across both tabs.
+        self.history_page.toast.connect(self.notify)
+
+        # Keep the chosen folder consistent across pages.
         self.single_tab.path_edit.textChanged.connect(self.playlist_tab.set_download_dir)
         self.playlist_tab.path_edit.textChanged.connect(self.single_tab.set_download_dir)
 
+        sp = self.settings_page
+        sp.theme_mode_changed.connect(lambda _m: self._apply_theme())
+        sp.accent_changed.connect(lambda _a: self._apply_theme())
+        sp.download_dir_changed.connect(self.single_tab.set_download_dir)
+        sp.download_dir_changed.connect(self.playlist_tab.set_download_dir)
+        sp.quality_changed.connect(self.single_tab.set_quality)
+        sp.quality_changed.connect(self.playlist_tab.set_quality)
+        sp.parallel_changed.connect(self.playlist_tab.set_parallel)
+
     # ------------------------------------------------------------------
-    # behaviour
+    # navigation
     # ------------------------------------------------------------------
-    def _set_tab_busy(self, name: str, busy: bool) -> None:
-        """Track which tabs have work in flight, so closing can warn about it."""
+    def section_names(self) -> list[str]:
+        return self.sidebar.labels()
+
+    @Slot(int)
+    def _show_page(self, index: int, animate: bool = True) -> None:
+        label, _icon, subtitle = PAGES[index]
+        self.page_title.setText(label)
+        self.page_subtitle.setText(subtitle)
+        if animate:
+            self.stack.set_current_animated(index)
+        else:
+            self.stack.setCurrentIndex(index)
+        if self.sidebar.current_index() != index:
+            self.sidebar.set_current(index)
+
+    def current_page(self) -> int:
+        return self.stack.currentIndex()
+
+    # ------------------------------------------------------------------
+    # responsiveness
+    # ------------------------------------------------------------------
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        width = event.size().width()
+        self.sidebar.set_compact(width < COMPACT_BELOW)
+        self.page_subtitle.setVisible(width >= 700)
+        super().resizeEvent(event)
+
+    # ------------------------------------------------------------------
+    # links: drag & drop and clipboard
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _url_from_mime(mime) -> str:
+        if mime.hasUrls():
+            for url in mime.urls():
+                text = url.toString()
+                if text.startswith("http"):
+                    return text
+        if mime.hasText():
+            text = mime.text().strip().splitlines()[0] if mime.text().strip() else ""
+            if text.startswith("http"):
+                return text
+        return ""
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._url_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        url = self._url_from_mime(event.mimeData())
+        if url:
+            event.acceptProposedAction()
+            self.open_link(url)
+
+    def open_link(self, url: str) -> None:
+        """Send a link to the right page and start fetching it."""
+        if classify_url(url) == "playlist":
+            self.sidebar.set_current(PAGE_PLAYLIST)
+            self.playlist_tab.open_url(url)
+        else:
+            self.sidebar.set_current(PAGE_VIDEO)
+            self.single_tab.open_url(url)
+        self._last_clipboard = url
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            # Give the clipboard a moment: some platforms update it after focus.
+            QTimer.singleShot(150, self._check_clipboard)
+        super().changeEvent(event)
+
+    def _check_clipboard(self) -> None:
+        if not self._settings.watch_clipboard:
+            return
+        text = QGuiApplication.clipboard().text().strip()
+        if not text or text == self._last_clipboard or not is_youtube_url(text):
+            return
+        self._last_clipboard = text
+        if text in (self.single_tab.url_edit.text().strip(),
+                    self.playlist_tab.url_edit.text().strip()):
+            return
+        kind = classify_url(text)
+        self.notify(ToastSpec(
+            "info",
+            "Playlist link copied" if kind == "playlist" else "Video link copied",
+            elide(text, 70),
+            action_text="Open it",
+            action=lambda: self.open_link(text),
+        ))
+
+    # ------------------------------------------------------------------
+    # notifications
+    # ------------------------------------------------------------------
+    @Slot(object)
+    def notify(self, spec: ToastSpec) -> None:
+        self.toasts.show(spec)
+        if (
+            spec.kind in ("success", "error", "warning")
+            and self.tray is not None
+            and self._settings.notify
+            and not self.isActiveWindow()
+            and spec.title in ("Download complete", "Playlist finished", "Download failed")
+        ):
+            icon = {
+                "success": QSystemTrayIcon.MessageIcon.Information,
+                "warning": QSystemTrayIcon.MessageIcon.Warning,
+                "error": QSystemTrayIcon.MessageIcon.Critical,
+            }[spec.kind]
+            self.tray.show()
+            self.tray.showMessage(spec.title, spec.message, icon, 6000)
+
+    def _bring_to_front(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot(object)
+    def _record_download(self, entry: HistoryEntry) -> None:
+        self.history_page.add(entry)
+
+    # ------------------------------------------------------------------
+    # busy state, log, status
+    # ------------------------------------------------------------------
+    def _set_tab_busy(self, name: str, index: int, busy: bool) -> None:
+        """Track which pages have work in flight, so closing can warn about it."""
         if busy:
             self._busy_tabs.add(name)
         else:
             self._busy_tabs.discard(name)
+        self.sidebar.set_busy(index, busy)
 
     @property
     def is_busy(self) -> bool:
@@ -168,54 +370,84 @@ class MainWindow(QMainWindow):
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"{timestamp}  {message}")
 
-    def _toggle_log(self, visible: bool) -> None:
-        self.log_view.setVisible(visible)
+    @Slot(str)
+    def set_status(self, message: str) -> None:
+        self.status_label.setText(message)
 
+    def _toggle_log(self, visible: bool) -> None:
+        self._log_anim.stop()
+        if visible:
+            self.log_view.setVisible(True)
+        self._log_anim.setStartValue(self.log_view.maximumHeight())
+        self._log_anim.setEndValue(LOG_HEIGHT if visible else 0)
+        self._log_anim.start()
+
+    def _log_anim_done(self) -> None:
+        if self.log_view.maximumHeight() == 0:
+            self.log_view.setVisible(False)
+
+    # ------------------------------------------------------------------
+    # theme
+    # ------------------------------------------------------------------
     @Slot()
     def toggle_theme(self) -> None:
-        self._settings.theme = "light" if self._settings.theme == "dark" else "dark"
-        self._palette = palette_for(self._settings.theme)
+        self._settings.theme_mode = "light" if self._palette.is_dark else "dark"
         self._apply_theme()
+        self.settings_page.load()
+
+    def _follow_system(self) -> None:
+        if self._settings.theme_mode == "system":
+            self._apply_theme()
 
     def _apply_theme(self) -> None:
+        self._palette = theme.resolve(self._settings.theme_mode, self._settings.accent)
         app = QApplication.instance()
         if app is not None:
-            apply_qt_palette(app, self._palette)
-        self.setStyleSheet(stylesheet(self._palette))
-        self.theme_button.setText(
-            "Light mode" if self._palette.name == "dark" else "Dark mode"
-        )
-        self.playlist_tab.apply_palette(self._palette)
-        self._style_ffmpeg_label()
+            theme.apply(app, self._palette)
+        self._on_theme_applied()
 
-    def _check_ffmpeg(self) -> None:
-        self._has_ffmpeg = find_ffmpeg() is not None
+    def _on_theme_applied(self) -> None:
+        p = self._palette
+        self.playlist_tab.apply_palette(p)
+        self.sidebar.set_theme_hint(p.is_dark)
+        app_icon = icons.app_icon(p.accent, p.bloom_b)
+        self.setWindowIcon(app_icon)
+        if self.tray is not None:
+            self.tray.setIcon(app_icon)
+        self._style_ffmpeg_chip()
+
+    def _report_ffmpeg(self) -> None:
         if self._has_ffmpeg:
             self.ffmpeg_label.setText("ffmpeg ready")
         else:
-            self.ffmpeg_label.setText("ffmpeg not found")
-            self.ffmpeg_label.setToolTip(
+            self.ffmpeg_label.setText("ffmpeg missing")
+            self.ffmpeg_chip.setToolTip(
                 "Without ffmpeg, high-resolution video and audio streams cannot be merged.\n"
                 "Install ffmpeg, or drop the binary in the app's bin/ folder."
             )
             self.append_log(
                 "ffmpeg was not found — quality above 720p and audio extraction need it."
             )
-        self._style_ffmpeg_label()
+        self._style_ffmpeg_chip()
 
-    def _style_ffmpeg_label(self) -> None:
-        found = getattr(self, "_has_ffmpeg", False)
-        colour = self._palette.success if found else self._palette.warning
-        self.ffmpeg_label.setStyleSheet(f"color: {colour};")
+    def _style_ffmpeg_chip(self) -> None:
+        colour = self._palette.success if self._has_ffmpeg else self._palette.warning
+        self.ffmpeg_dot.setStyleSheet(f"color: {colour}; font-size: 10px;")
 
+    # ------------------------------------------------------------------
+    # window state
+    # ------------------------------------------------------------------
     def _restore_geometry(self) -> None:
         saved = self._settings.geometry
         if saved:
             self.restoreGeometry(saved)
         else:
-            self.resize(1040, 720)
+            self.resize(1120, 760)
+        index = self._settings.nav_index
+        if 0 <= index < len(PAGES) and index != PAGE_SETTINGS:
+            self._show_page(index, animate=False)
 
-    def closeEvent(self, event: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self.is_busy:
             answer = QMessageBox.question(
                 self,
@@ -228,6 +460,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self._settings.geometry = self.saveGeometry().data()
+        self._settings.nav_index = self.current_page()
+        if self.tray is not None:
+            self.tray.hide()
         self.single_tab.shutdown()
         self.playlist_tab.shutdown()
         super().closeEvent(event)

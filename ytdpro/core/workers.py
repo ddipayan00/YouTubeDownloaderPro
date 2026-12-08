@@ -42,9 +42,11 @@ class DownloadWorker(QRunnable):
         cancel_event: threading.Event | None = None,
         concurrent_fragments: int = 4,
         output_template: str = "%(title)s.%(ext)s",
+        extras: engine.DownloadExtras | None = None,
     ) -> None:
         super().__init__()
         self.signals = DownloadSignals()
+        self.extras = extras
         self.task = task
         self.destination = destination
         self.preset = preset
@@ -91,6 +93,7 @@ class DownloadWorker(QRunnable):
                 log_callback=self._on_log,
                 concurrent_fragments=self.concurrent_fragments,
                 output_template=self.output_template,
+                extras=self.extras,
             )
         except engine.DownloadCancelled:
             self.signals.cancelled.emit(task_id)

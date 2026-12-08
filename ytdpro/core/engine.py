@@ -11,6 +11,7 @@ import shutil
 import sys
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import yt_dlp
@@ -108,6 +109,40 @@ class _YdlLogger:
 
     def error(self, msg: str) -> None:
         self._emit(f"Error: {msg}")
+
+
+@dataclass(frozen=True)
+class DownloadExtras:
+    """Optional, user-controlled additions to every download.
+
+    ``rate_limit_kib`` of 0 means unlimited. Metadata and subtitle embedding are
+    ffmpeg post-processing steps, so they quietly do nothing without ffmpeg.
+    """
+
+    rate_limit_kib: int = 0
+    embed_metadata: bool = False
+    embed_subtitles: bool = False
+    subtitle_langs: tuple[str, ...] = ("en", "en-US", "en-GB")
+
+
+def apply_extras(
+    options: dict, extras: DownloadExtras, *, audio_only: bool, has_ffmpeg: bool
+) -> dict:
+    """Merge :class:`DownloadExtras` into a yt-dlp option dict (returns the same dict)."""
+    if extras.rate_limit_kib > 0:
+        options["ratelimit"] = extras.rate_limit_kib * 1024
+    postprocessors = list(options.get("postprocessors") or [])
+    if has_ffmpeg and extras.embed_subtitles and not audio_only:
+        options["writesubtitles"] = True
+        options["subtitleslangs"] = list(extras.subtitle_langs)
+        postprocessors.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
+    if has_ffmpeg and extras.embed_metadata:
+        postprocessors.append(
+            {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": not audio_only}
+        )
+    if postprocessors:
+        options["postprocessors"] = postprocessors
+    return options
 
 
 def _base_options(log_callback: LogCallback | None) -> dict:
@@ -222,6 +257,7 @@ def build_download_options(
     concurrent_fragments: int = 4,
     output_template: str = "%(title)s.%(ext)s",
     log_callback: LogCallback | None = None,
+    extras: DownloadExtras | None = None,
 ) -> dict:
     """Assemble the yt-dlp option dict for one download."""
     has_ffmpeg = bool(ffmpeg_location)
@@ -258,6 +294,8 @@ def build_download_options(
 
     if ffmpeg_location:
         options["ffmpeg_location"] = ffmpeg_location
+    if extras is not None:
+        apply_extras(options, extras, audio_only=preset.audio_only, has_ffmpeg=has_ffmpeg)
     return options
 
 
@@ -271,6 +309,7 @@ def download(
     log_callback: LogCallback | None = None,
     concurrent_fragments: int = 4,
     output_template: str = "%(title)s.%(ext)s",
+    extras: DownloadExtras | None = None,
 ) -> str:
     """Download one video. Returns the final file path.
 
@@ -312,6 +351,7 @@ def download(
         concurrent_fragments=concurrent_fragments,
         output_template=output_template,
         log_callback=log_callback,
+        extras=extras,
     )
     options["progress_hooks"] = [progress_hook]
     options["postprocessor_hooks"] = [postprocessor_hook]

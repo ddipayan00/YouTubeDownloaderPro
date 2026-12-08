@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
 from .core.engine import find_ffmpeg
@@ -18,6 +19,28 @@ def configure_logging(verbose: bool = False) -> None:
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s  %(levelname)-7s %(name)s  %(message)s",
     )
+
+
+UI_FONTS = [
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "SF Pro Text",
+    ".AppleSystemUIFont",
+    "Inter",
+    "Cantarell",
+    "Noto Sans",
+    "Ubuntu",
+]
+
+
+def ui_font(fallback: QFont) -> QFont:
+    """The platform's modern UI face, at a comfortable size."""
+    font = QFont(fallback)
+    font.setFamilies([*UI_FONTS, fallback.family()])
+    font.setPointSize(10)
+    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return font
 
 
 def run_self_test(app: QApplication) -> int:
@@ -33,7 +56,7 @@ def run_self_test(app: QApplication) -> int:
     print(f"version      : {__version__}")
     print(f"frozen       : {getattr(sys, 'frozen', False)}")
     print(f"qt style     : {app.style().objectName()}")
-    print(f"tabs         : {[window.tabs.tabText(i) for i in range(window.tabs.count())]}")
+    print(f"sections     : {window.section_names()}")
     print(f"ffmpeg       : {ffmpeg or 'NOT FOUND'}")
     if not ffmpeg:
         print("self-test FAILED: no ffmpeg available to this build", file=sys.stderr)
@@ -46,13 +69,18 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     configure_logging(verbose="--verbose" in argv)
 
+    # Crisp rendering on fractional scaling (125%, 150%...) instead of rounding.
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(argv)
     app.setApplicationName(APP)
     app.setOrganizationName(ORG)
+    app.setApplicationDisplayName(APP)
     # Fusion is the one style available on every platform, so the stylesheet
     # renders identically on Windows, macOS and Linux.
     app.setStyle("Fusion")
-    app.setFont(QFont(app.font().family(), 10))
+    app.setFont(ui_font(app.font()))
 
     if "--self-test" in argv:
         return run_self_test(app)

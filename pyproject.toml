@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "youtube-downloader-pro"
-version = "2.0.0"
+version = "2.1.0"
 description = "A Qt desktop front end for yt-dlp with parallel playlist downloads"
 readme = "README.md"
 requires-python = ">=3.10"

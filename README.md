@@ -25,14 +25,25 @@ progress, speed and ETA.
 
 **Throughout**
 - Cancel cleanly at any point — a whole run, or one video from its right-click menu.
-- Dark and light themes.
+- A translucent glass interface with smooth animations everywhere — page transitions,
+  gliding progress bars, smooth wheel scrolling and non-blocking notifications.
+- Light, dark, or follow the system — plus seven accent colours.
+- Fully responsive: from a small side-by-side window up to full screen, layouts reflow and
+  the sidebar collapses to icons instead of anything getting clipped.
+- **History** of everything you have downloaded — search it, open the file, show it in its
+  folder, copy the link.
+- **Drag & drop** a link onto the window, or copy one and switch back to the app — it
+  offers to open it. Playlist links go to Playlist, everything else to Video.
+- Optional speed limit, embedded title/channel/chapters, and embedded English subtitles.
+- Desktop notifications when a download finishes while the app is in the background.
+- Filter the playlist queue and retry every failed video with one click.
 - Twelve quality presets from 4K down to 144p, plus MP3 and M4A audio extraction.
 - Sub-1080p presets prefer **H.264 + AAC**, so the files play on anything. 1440p/4K take the
   best available stream, since YouTube only publishes those as VP9/AV1.
 - An activity log you can open when something goes wrong.
 - Your folder, quality, theme and parallel limit are remembered between sessions.
 
-| Single video | Light theme |
+| Video | Light theme |
 |---|---|
 | ![Single video tab](assets/screenshot-single.png) | ![Light theme](assets/screenshot-light.png) |
 
@@ -78,14 +89,19 @@ The status bar tells you which state you are in on every launch.
 
 ## Using it
 
-**A single video** — paste a URL, optionally hit *Fetch info* to confirm it is the right
-video, pick a quality and folder, then *Download*.
+**A single video** — paste a link (or drop it on the window), optionally hit *Fetch* to
+confirm it is the right video, pick a quality and folder, then *Download*.
 
-**A playlist** — paste a playlist URL and hit *Fetch playlist*. Every video appears in the
-queue. Untick anything you do not want, set **Parallel downloads**, then *Download selected*.
+**A playlist** — paste a playlist link and hit *Fetch*. Every video appears in the queue.
+Untick anything you do not want, set **At once** (parallel downloads), then *Download
+selected*. Type in the filter box to find a video in a long playlist; *Retry failed* re-queues
+everything that failed or was cancelled.
 
-Right-click any row in the queue to cancel just that video, copy its URL, open it in a
-browser, or copy the error if it failed.
+Right-click any row in the queue to cancel just that video, copy its link, open it in a
+browser, or copy the error if it failed. Finished downloads are listed under **History**.
+
+**Settings** holds the theme, accent colour, default folder/quality/parallel limit, speed
+limit, metadata and subtitle embedding, and notification/clipboard behaviour.
 
 ### Choosing a parallel limit
 
@@ -97,7 +113,9 @@ parallelism saves. If you see videos failing in bursts, lower it.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+D` / `Ctrl+P` | Switch to the Single Video / Playlist tab |
+| `Ctrl+1` … `Ctrl+4` | Video / Playlist / History / Settings |
+| `Ctrl+D` / `Ctrl+P` | Video / Playlist |
+| `Ctrl+,` | Settings |
 | `Ctrl+L` | Show or hide the activity log |
 | `Ctrl+T` | Toggle dark / light theme |
 | `Ctrl+Q` | Quit |
@@ -190,14 +208,21 @@ ytdpro/
 │   ├── engine.py          yt-dlp wrapper: metadata, download, ffmpeg discovery
 │   ├── formats.py         Quality presets and their format selectors
 │   ├── tasks.py           DownloadTask / Progress / TaskStatus + formatting
+│   ├── history.py         Persistent download history (JSON)
 │   └── workers.py         QRunnable workers and the parallel DownloadPool
 └── ui/
-    ├── main_window.py     Shell: header, tabs, activity log, status bar
-    ├── single_tab.py      Single video tab
-    ├── playlist_tab.py    Playlist tab
+    ├── main_window.py     Shell: backdrop, sidebar, pages, drawer, toasts, drag & drop
+    ├── sidebar.py         Collapsible navigation with a sliding selection
+    ├── single_tab.py      Video page
+    ├── playlist_tab.py    Playlist page
     ├── playlist_model.py  Queue table model + progress-bar delegate
-    ├── theme.py           Palettes and the generated stylesheet
-    └── common.py          Shared widgets (Card, StatRow)
+    ├── history_page.py    History page
+    ├── settings_page.py   Settings page
+    ├── theme.py           Glass palettes, accents and the generated stylesheet
+    ├── effects.py         Backdrop, animated progress, smooth scrolling, toasts
+    ├── widgets.py         Responsive rows, segmented control, toggle switch, …
+    ├── icons.py           Inline SVG icon set, tinted per theme
+    └── common.py          Shared widgets (Card, StatRow) and link helpers
 
 tools/
 ├── fetch_ffmpeg.py        Downloads a static ffmpeg/ffprobe for this platform
@@ -230,7 +255,11 @@ python -m pytest
 ```
 
 Covers the pure logic — format selection and its ffmpeg fallback, byte/duration/speed
-formatting, task state, error translation and folder-name sanitisation. No network needed.
+formatting, task state, error translation, folder-name sanitisation, download extras,
+history persistence, link classification and theme colour maths. No network needed.
+
+The design and rationale behind the current interface are in
+[docs/UI_REVAMP_PLAN.md](docs/UI_REVAMP_PLAN.md).
 
 ---
 
