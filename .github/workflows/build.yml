@@ -143,7 +143,10 @@ jobs:
           set -euo pipefail
           unsigned=$(find dist -name "*.apk" | head -n 1)
           echo "Unsigned APK: $unsigned"
-          tools=$(ls -d "$HOME"/.cache/briefcase/tools/android_sdk/build-tools/* | sort -V | tail -n 1)
+          # Briefcase uses the runner's SDK (ANDROID_HOME) if there is one, else its own.
+          sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.cache/briefcase/tools/android_sdk}}
+          tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -n 1)
+          echo "Build tools: $tools"
           if [ -n "${KEYSTORE_B64:-}" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
             "$tools/zipalign" -f -p 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
