@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
-from ..core.engine import find_ffmpeg
+from ..core.engine import COOKIE_BROWSERS, find_ffmpeg, set_cookie_source
 from ..settings import MAX_PARALLEL, MIN_PARALLEL, THEME_MODES, Settings
 from . import theme
 from .common import Card, button
@@ -55,11 +56,14 @@ def separator() -> QFrame:
 
 
 class SettingsPage(QWidget):
+    COOKIE_FILE = "__file__"
+
     theme_mode_changed = Signal(str)
     accent_changed = Signal(str)
     download_dir_changed = Signal(str)
     quality_changed = Signal(str)
     parallel_changed = Signal(int)
+    cookies_changed = Signal()
 
     def __init__(self, settings: Settings, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -149,6 +153,23 @@ class SettingsPage(QWidget):
         card.add(setting_row("Speed limit", "Per download. Keep some bandwidth for everything "
                              "else. Applies to downloads started after the change.",
                              self.speed_spin))
+        card.add(separator())
+
+        self.cookies_combo = QComboBox()
+        self.cookies_combo.addItem("Off", "")
+        for key, name in COOKIE_BROWSERS:
+            self.cookies_combo.addItem(f"From {name}", key)
+        self.cookies_combo.addItem("From a cookies.txt file…", self.COOKIE_FILE)
+        self.cookies_combo.setMinimumWidth(220)
+        self.cookies_combo.activated.connect(self._on_cookies)
+        self.cookies_row = setting_row(
+            "Sign-in cookies",
+            "Fixes YouTube's \"confirm you're not a bot\" check by sending your YouTube "
+            "sign-in from a browser where you are logged in. The cookies are read locally and "
+            "only sent to YouTube.",
+            self.cookies_combo,
+        )
+        card.add(self.cookies_row)
         return card
 
     def _processing_card(self) -> Card:
@@ -208,6 +229,7 @@ class SettingsPage(QWidget):
             self.subs_switch.setChecked(s.embed_subtitles)
             self.notify_switch.setChecked(s.notify)
             self.clipboard_switch.setChecked(s.watch_clipboard)
+            self._show_cookie_choice()
         finally:
             self._loading = False
         self._update_about()
@@ -268,6 +290,44 @@ class SettingsPage(QWidget):
             return
         self._settings.max_parallel = value
         self.parallel_changed.emit(value)
+
+    def _show_cookie_choice(self) -> None:
+        s = self._settings
+        if s.cookies_browser:
+            index = self.cookies_combo.findData(s.cookies_browser)
+        elif s.cookies_file:
+            index = self.cookies_combo.findData(self.COOKIE_FILE)
+            self.cookies_combo.setItemText(
+                index, f"From {s.cookies_file.replace(chr(92), '/').rsplit('/', 1)[-1]}"
+            )
+        else:
+            index = 0
+        self.cookies_combo.setCurrentIndex(max(0, index))
+        self.cookies_combo.setToolTip(s.cookies_file if s.cookies_file and not
+                                      s.cookies_browser else "")
+
+    def _on_cookies(self, index: int) -> None:
+        key = self.cookies_combo.itemData(index)
+        if key == self.COOKIE_FILE:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose a cookies.txt file", self._settings.cookies_file,
+                "Cookies (*.txt);;All files (*)",
+            )
+            if not path:
+                self._show_cookie_choice()  # cancelled: keep the previous choice
+                return
+            self._settings.cookies_browser = ""
+            self._settings.cookies_file = path
+        else:
+            self._settings.cookies_browser = key
+        set_cookie_source(self._settings.cookie_source())
+        self._show_cookie_choice()
+        self.cookies_changed.emit()
+
+    def focus_cookies(self) -> None:
+        """Scroll the cookie setting into view and open its list."""
+        self.cookies_combo.setFocus()
+        self.cookies_combo.showPopup()
 
     def _on_speed(self, value: int) -> None:
         if not self._loading:

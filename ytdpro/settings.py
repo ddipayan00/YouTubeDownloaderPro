@@ -152,6 +152,30 @@ class Settings:
         )
 
     @property
+    def cookies_browser(self) -> str:
+        """yt-dlp browser key to read YouTube cookies from, or '' for none."""
+        return self._get("cookies_browser", "", str)
+
+    @cookies_browser.setter
+    def cookies_browser(self, value: str) -> None:
+        self._store.setValue("cookies_browser", value or "")
+
+    @property
+    def cookies_file(self) -> str:
+        """A Netscape-format cookies.txt, used when no browser is chosen."""
+        return self._get("cookies_file", "", str)
+
+    @cookies_file.setter
+    def cookies_file(self, value: str) -> None:
+        self._store.setValue("cookies_file", value or "")
+
+    def cookie_source(self):
+        from .core.engine import CookieSource
+
+        return CookieSource(browser=self.cookies_browser,
+                            file="" if self.cookies_browser else self.cookies_file)
+
+    @property
     def playlist_subfolder(self) -> bool:
         return self._store.value("playlist_subfolder", True, type=bool)
 

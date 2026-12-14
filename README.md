@@ -117,6 +117,15 @@ The app finds a runtime on your `PATH` and in the usual per-user install folders
 uses at startup. Without one, some qualities can be missing and downloads fail with
 HTTP 403 more often.
 
+### "Sign in to confirm you're not a bot"
+
+YouTube sometimes demands a sign-in from a whole network (often VPNs, shared or cloud IPs).
+Fix it under **Settings → Downloads → Sign-in cookies**: pick a browser where you are signed in
+to YouTube (Firefox, Chrome, Brave, Edge, …), or a `cookies.txt` file exported from one. The
+cookies are read on your machine and only sent to YouTube. When the error appears, its
+*Set up cookies* button takes you straight there. Chromium-based browsers can lock their cookie
+database while open; if reading fails, close the browser or use Firefox.
+
 ### HTTP 403 Forbidden
 
 YouTube sometimes refuses a freshly signed stream link. A download that hits a 403 is retried

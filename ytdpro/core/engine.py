@@ -46,9 +46,68 @@ FFMPEG_HINT = (
 
 BOT_CHECK_HINT = (
     "YouTube is asking this network to sign in before it serves videos (its "
-    "\"confirm you're not a bot\" check). Wait a while and try again, or try "
-    "another connection."
+    "\"confirm you're not a bot\" check). Turn on Sign-in cookies in Settings, "
+    "using a browser where you are signed in to YouTube, then try again. Waiting "
+    "a while or switching connection can also help."
 )
+
+BOT_CHECK_WITH_COOKIES_HINT = (
+    "YouTube still asked to confirm you're not a bot, even with your sign-in "
+    "cookies. Open YouTube in {source} and check you are signed in (play any "
+    "video there once), then try again."
+)
+
+# Browsers yt-dlp can read cookies from, as (yt-dlp key, display name).
+COOKIE_BROWSERS = (
+    ("firefox", "Firefox"),
+    ("chrome", "Chrome"),
+    ("chromium", "Chromium"),
+    ("brave", "Brave"),
+    ("edge", "Edge"),
+    ("opera", "Opera"),
+    ("vivaldi", "Vivaldi"),
+    ("whale", "Whale"),
+    ("safari", "Safari"),
+)
+
+
+@dataclass(frozen=True)
+class CookieSource:
+    """Where yt-dlp gets YouTube sign-in cookies from; empty means none."""
+
+    browser: str = ""
+    file: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.browser or self.file)
+
+    def describe(self) -> str:
+        if self.browser:
+            return dict(COOKIE_BROWSERS).get(self.browser, self.browser)
+        if self.file:
+            return Path(self.file).name
+        return ""
+
+    def options(self) -> dict:
+        if self.browser:
+            return {"cookiesfrombrowser": (self.browser,)}
+        if self.file and Path(self.file).is_file():
+            return {"cookiefile": self.file}
+        return {}
+
+
+_cookies = CookieSource()
+
+
+def set_cookie_source(source: CookieSource) -> None:
+    """Applies to every metadata fetch and download started afterwards."""
+    global _cookies
+    _cookies = source
+
+
+def cookie_source() -> CookieSource:
+    return _cookies
 
 
 FORBIDDEN_HINT = (
@@ -78,7 +137,16 @@ def explain_error(message: str, *, has_ffmpeg: bool) -> str:
         return FFMPEG_HINT
     lowered = message.lower()
     if "confirm you" in lowered and "not a bot" in lowered:
+        if _cookies.enabled:
+            return BOT_CHECK_WITH_COOKIES_HINT.format(source=_cookies.describe())
         return BOT_CHECK_HINT
+    if _cookies.browser and ("cookie" in lowered or "keyring" in lowered):
+        return (
+            f"Could not read your {_cookies.describe()} cookies. Make sure {_cookies.describe()} "
+            "is installed and has been opened at least once (close it if it keeps the cookie "
+            "database locked), or pick another browser or a cookies.txt file in Settings.\n\n"
+            f"Details: {message}"
+        )
     if is_forbidden(message):
         return FORBIDDEN_HINT if find_js_runtimes() else f"{FORBIDDEN_HINT} {JS_RUNTIME_HINT}"
     return message
@@ -272,6 +340,7 @@ def _base_options(log_callback: LogCallback | None) -> dict:
         "ignoreerrors": False,
         "logger": _YdlLogger(log_callback),
     }
+    options |= _cookies.options()
     runtimes = find_js_runtimes()
     if runtimes:
         # A fresh dict per call: yt-dlp normalises the one it is given in place.

@@ -128,3 +128,40 @@ class TestForbidden:
         with pytest.raises(engine.DownloadCancelled):
             engine.download(DownloadTask(url="https://y/1"), tmp_path,
                             preset_by_label("Best available"), cancel_event=cancel)
+
+
+class TestCookies:
+    @pytest.fixture(autouse=True)
+    def _reset(self):
+        yield
+        engine.set_cookie_source(engine.CookieSource())
+
+    def test_off_by_default(self):
+        opts = engine._base_options(None)
+        assert "cookiesfrombrowser" not in opts and "cookiefile" not in opts
+
+    def test_browser(self):
+        engine.set_cookie_source(engine.CookieSource(browser="firefox"))
+        assert engine._base_options(None)["cookiesfrombrowser"] == ("firefox",)
+
+    def test_file_must_exist(self, tmp_path):
+        missing = engine.CookieSource(file=str(tmp_path / "nope.txt"))
+        assert missing.options() == {}
+        jar = tmp_path / "cookies.txt"
+        jar.write_text("# Netscape HTTP Cookie File\n")
+        engine.set_cookie_source(engine.CookieSource(file=str(jar)))
+        opts = engine.build_download_options(preset_by_label("Best available"), tmp_path)
+        assert opts["cookiefile"] == str(jar)
+
+    def test_bot_check_points_at_the_setting(self):
+        raw = "ERROR: [youtube] x: Sign in to confirm you’re not a bot."
+        assert "Sign-in cookies" in engine.explain_error(raw, has_ffmpeg=True)
+        engine.set_cookie_source(engine.CookieSource(browser="chrome"))
+        assert "signed in" in engine.explain_error(raw, has_ffmpeg=True)
+        assert "Chrome" in engine.explain_error(raw, has_ffmpeg=True)
+
+    def test_unreadable_browser_cookies(self):
+        engine.set_cookie_source(engine.CookieSource(browser="brave"))
+        msg = engine.explain_error("could not find brave cookies database in /x",
+                                   has_ffmpeg=True)
+        assert msg.startswith("Could not read your Brave cookies")

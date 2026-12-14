@@ -19,7 +19,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.engine import JS_RUNTIME_HINT, describe_js_runtime, find_ffmpeg
+from ..core.engine import (
+    JS_RUNTIME_HINT,
+    cookie_source,
+    describe_js_runtime,
+    find_ffmpeg,
+    set_cookie_source,
+)
 from ..core.history import HistoryEntry, HistoryStore
 from ..core.workers import DownloadPool
 from ..settings import Settings, app_data_dir
@@ -54,6 +60,7 @@ class MainWindow(QMainWindow):
         self._last_clipboard = ""
         self._has_ffmpeg = find_ffmpeg() is not None
         self._history = history or HistoryStore(app_data_dir() / "history.json")
+        set_cookie_source(settings.cookie_source())
 
         self._palette = theme.resolve(settings.theme_mode, settings.accent)
         app = QApplication.instance()
@@ -354,6 +361,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     @Slot(object)
     def notify(self, spec: ToastSpec) -> None:
+        if (spec.kind == "error" and spec.action is None and "Sign-in cookies" in spec.message):
+            # The bot check: offer the one setting that fixes it.
+            spec.action_text = "Set up cookies"
+            spec.action = self.show_cookie_settings
         self.toasts.show(spec)
         if (
             spec.kind in ("success", "error", "warning")
@@ -370,6 +381,14 @@ class MainWindow(QMainWindow):
             }[spec.kind]
             self.tray.show()
             self.tray.showMessage(spec.title, spec.message, icon, 6000)
+
+    def show_cookie_settings(self) -> None:
+        self.sidebar.set_current(PAGE_SETTINGS)
+        page = self.stack.widget(PAGE_SETTINGS)
+        QTimer.singleShot(250, lambda: (
+            page.ensureWidgetVisible(self.settings_page.cookies_row),
+            self.settings_page.focus_cookies(),
+        ))
 
     def _bring_to_front(self) -> None:
         self.showNormal()
@@ -459,6 +478,9 @@ class MainWindow(QMainWindow):
             self.append_log(
                 "ffmpeg was not found — quality above 720p and audio extraction need it."
             )
+        cookies = cookie_source()
+        if cookies.enabled:
+            self.append_log(f"Using YouTube sign-in cookies from {cookies.describe()}.")
         runtime = describe_js_runtime()
         if runtime:
             self.append_log(f"JavaScript runtime for YouTube: {runtime}")
