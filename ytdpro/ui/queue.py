@@ -216,11 +216,17 @@ class QueueController(QObject):
     # -- worker signals --------------------------------------------------
     @Slot(int)
     def _on_started(self, task_id: int) -> None:
+        if task_id not in self._inflight:
+            return
         self._model.set_status(task_id, TaskStatus.FETCHING)
         self.changed.emit()
 
     @Slot(int, object)
     def _on_progress(self, task_id: int, progress: Progress) -> None:
+        if task_id not in self._inflight:
+            # A queued update from the worker thread can land after the task
+            # already ended (e.g. a parked download cancelled from the GUI).
+            return
         if progress.status is TaskStatus.DOWNLOADING and self._pool.is_paused(task_id):
             return  # a last update raced the pause; keep the row on "Paused"
         self._model.update_progress(task_id, progress)

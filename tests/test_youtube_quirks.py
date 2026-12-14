@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+import sys
 import threading
 
 import pytest
@@ -28,10 +29,15 @@ def _fake_exe(folder, name):
 
 
 class TestJsRuntimes:
+    @pytest.mark.skipif(sys.platform == "win32", reason="nvm's layout is Unix-only")
     def test_finds_nvm_node_outside_path(self, tmp_path, monkeypatch):
         monkeypatch.setattr(engine.shutil, "which", lambda _name: None)
         monkeypatch.setattr(engine.Path, "home", classmethod(lambda cls: tmp_path))
         monkeypatch.delenv("NVM_DIR", raising=False)
+        # Only look inside the fake home: CI machines have their own node.
+        search = engine._js_search_dirs
+        monkeypatch.setattr(engine, "_js_search_dirs",
+                            lambda: [d for d in search() if tmp_path in d.parents])
         _fake_exe(tmp_path / ".nvm/versions/node/v18.2.0/bin", "node")
         newest = _fake_exe(tmp_path / ".nvm/versions/node/v24.18.0/bin", "node")
         assert engine.find_js_runtimes() == {"node": {"path": str(newest)}}
