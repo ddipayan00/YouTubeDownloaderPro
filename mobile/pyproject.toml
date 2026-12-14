@@ -9,7 +9,7 @@
 [tool.briefcase]
 project_name = "youtube-downloader-pro"
 bundle = "com.ddipayan00"
-version = "1.0.1"
+version = "1.1.0"
 url = "https://github.com/ddipayan00/YouTubeDownloaderPro"
 license = "MIT"
 license-files = ["LICENSE"]

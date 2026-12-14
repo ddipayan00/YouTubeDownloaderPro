@@ -226,7 +226,12 @@ class Sidebar(QFrame):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self._ind_anim.state() != QVariantAnimation.State.Running:
+        if self._ind_anim.state() == QVariantAnimation.State.Running:
+            # The rail is changing width mid-glide: aim at where the item is now.
+            target = self._target_rect()
+            if target is not None:
+                self._ind_anim.setEndValue(target)
+        else:
             self._snap_indicator()
 
     def showEvent(self, event) -> None:  # noqa: N802

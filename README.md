@@ -1,8 +1,9 @@
 # YouTube Downloader Pro
 
 A YouTube downloader built with **PySide6 (Qt)** and **yt-dlp** for Windows, macOS and Linux,
-plus an **Android app**. Download a single video, or queue a whole playlist and pull several
-videos down at once — with live per-video progress, speed and ETA, and pause/resume.
+plus an **Android app**. Download one video, a batch of links, or whole playlists, several
+at once through a single shared queue — with live per-video progress, speed and ETA, and
+pause/resume.
 
 ![Playlist tab](assets/screenshot-playlist.png)
 
@@ -16,12 +17,25 @@ videos down at once — with live per-video progress, speed and ETA, and pause/r
 - **You choose how many download at the same time** (1–8). The rest wait in a queue and start
   as slots free up, so a 500-video playlist does not spawn 500 threads.
 - Change the parallel limit *while a run is in progress* — it applies to everything still queued.
+- Fetch more playlists while one is downloading: their videos are added to the list (duplicates
+  skipped) and can be queued straight away. Each keeps its own subfolder.
 - One dead or region-blocked video fails on its own row and the rest of the run carries on.
 - Optional playlist subfolder, with files numbered in playlist order.
 
-**Single video**
+**Single videos, one or many**
 - Fetch info first: thumbnail, title, channel, duration and view count before you download.
-- Live progress bar with size, speed and ETA.
+- Paste several links at once (spaces, commas or new lines) and *Download* queues them all.
+  Press *Download* again while others are running to add more.
+- Each video gets a row in the page's queue; the stat tiles show the combined progress,
+  size, speed and ETA. *Retry failed* and *Clear finished* tidy up afterwards.
+- A playlist link pasted here is handed to the Playlist page and downloaded there.
+
+**One queue for everything**
+- The Video and Playlist pages share one download queue, so the **At once** limit (1–8)
+  counts every download in the app. Anything past it waits as *Queued*.
+- Single videos start ahead of a long playlist backlog, so a quick one-off never waits
+  behind 300 playlist items.
+- A video paused while still waiting gives its slot to the next one in line.
 
 **Throughout**
 - **Pause and resume** a download, a whole playlist run, or one video from its right-click
@@ -92,6 +106,23 @@ The app finds ffmpeg in either of two places:
 
 The status bar tells you which state you are in on every launch.
 
+### A JavaScript runtime is recommended
+
+YouTube now hides its video streams behind JavaScript challenges. yt-dlp solves them with the
+bundled `yt-dlp-ejs` scripts, but it needs a JavaScript runtime to run them: install
+**[Deno](https://deno.com)** (preferred) or **Node.js**. Bun and QuickJS also work.
+
+The app finds a runtime on your `PATH` and in the usual per-user install folders (nvm,
+`~/.deno`, `~/.bun`, Homebrew) that a desktop launcher does not see, and logs which one it
+uses at startup. Without one, some qualities can be missing and downloads fail with
+HTTP 403 more often.
+
+### HTTP 403 Forbidden
+
+YouTube sometimes refuses a freshly signed stream link. A download that hits a 403 is retried
+automatically, up to twice, with newly extracted links, which is usually enough. If it still
+fails, wait a few minutes and use *Retry failed*.
+
 ---
 
 ### Linux: add it to your applications menu
@@ -136,16 +167,18 @@ briefcase run android        # builds, then starts it on an emulator or a connec
 
 ## Using it
 
-**A single video** — paste a link (or drop it on the window), optionally hit *Fetch* to
-confirm it is the right video, pick a quality and folder, then *Download*.
+**Videos** — paste a link (or drop it on the window), optionally hit *Fetch* to confirm it
+is the right video, pick a quality and folder, then *Download*. Paste several links to queue
+them all in one go, and keep adding more while they download.
 
-**A playlist** — paste a playlist link and hit *Fetch*. Every video appears in the queue.
+**A playlist** — paste a playlist link and hit *Fetch*. Every video appears in the queue
+(fetching another playlist adds its videos to the same list; the bin icon clears it).
 Untick anything you do not want, set **At once** (parallel downloads), then *Download
 selected*. Type in the filter box to find a video in a long playlist; *Retry failed* re-queues
 everything that failed or was cancelled.
 
-Right-click any row in the queue to cancel just that video, copy its link, open it in a
-browser, or copy the error if it failed. Finished downloads are listed under **History**.
+Right-click any row in either queue to pause, resume or cancel just that video, download it
+again, copy its link, open it in a browser, or copy the error if it failed. Finished downloads are listed under **History**.
 
 **Settings** holds the theme, accent colour, default folder/quality/parallel limit, speed
 limit, metadata and subtitle embedding, and notification/clipboard behaviour.
@@ -210,7 +243,7 @@ macOS Apple Silicon and macOS Intel — and uploads one archive per platform. Th
 only way to produce every executable without owning every machine.
 
 ```bash
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.1.0 && git push origin v1.1.0
 ```
 
 The same workflow also builds and signs the Android APK. Pushing a `v*` tag attaches all
@@ -265,13 +298,14 @@ ytdpro/
 │   ├── formats.py         Quality presets and their format selectors
 │   ├── tasks.py           DownloadTask / Progress / TaskStatus + formatting
 │   ├── history.py         Persistent download history (JSON)
-│   └── workers.py         QRunnable workers and the parallel DownloadPool
+│   └── workers.py         QRunnable workers and the app-wide DownloadPool
 └── ui/
     ├── main_window.py     Shell: backdrop, sidebar, pages, drawer, toasts, drag & drop
     ├── sidebar.py         Collapsible navigation with a sliding selection
     ├── single_tab.py      Video page
     ├── playlist_tab.py    Playlist page
     ├── playlist_model.py  Queue table model + progress-bar delegate
+    ├── queue.py           QueueController: one page's share of the shared download queue
     ├── history_page.py    History page
     ├── settings_page.py   Settings page
     ├── theme.py           Glass palettes, accents and the generated stylesheet
@@ -296,9 +330,11 @@ tools/
 
 **How the threading works.** Every blocking yt-dlp call runs in a `QRunnable` on a
 `QThreadPool`; results come back as Qt signals, which are delivered on the GUI thread, so no
-widget is ever touched from a worker. The "parallel downloads" spinner is wired straight to
-`QThreadPool.setMaxThreadCount()` — submitted work beyond that limit queues instead of
-running. Cancellation is a `threading.Event` per task that the yt-dlp progress hook checks
+widget is ever touched from a worker. Both pages submit to one `DownloadPool`, whose "at
+once" limit is `QThreadPool.setMaxThreadCount()` — submitted work beyond that limit queues
+instead of running, ordered by priority (single videos first) and then first-in, first-out.
+A download paused before it got a thread "parks" and is re-submitted on resume, so a paused
+item never holds a slot that queued work could use. Cancellation is a `threading.Event` per task that the yt-dlp progress hook checks
 on every callback.
 
 `core/` deliberately imports no Qt, so the download engine can be driven from a plain script:
@@ -345,4 +381,4 @@ YouTube's Terms of Service. That is on you.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-Version: 1.0.1
+Version: 1.1.0

@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.engine import find_ffmpeg
+from ..core.engine import JS_RUNTIME_HINT, describe_js_runtime, find_ffmpeg
 from ..core.history import HistoryEntry, HistoryStore
+from ..core.workers import DownloadPool
 from ..settings import Settings, app_data_dir
 from . import icons, theme
 from .common import ScrollPage, classify_url, elide, is_youtube_url
@@ -37,8 +38,8 @@ COMPACT_BELOW = 860
 APP_NAME = "YouTube Downloader Pro"
 
 PAGES = (
-    ("Video", "video", "Download one video in the quality you want."),
-    ("Playlist", "playlist", "Queue a whole playlist and download several videos at once."),
+    ("Video", "video", "Download one video or many at once; extras wait in the queue."),
+    ("Playlist", "playlist", "Queue whole playlists and download several videos at once."),
     ("History", "history", "Everything you have downloaded, in one place."),
     ("Settings", "settings", "Appearance, download defaults and behaviour."),
 )
@@ -63,8 +64,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(QSize(560, 520))
         self.setAcceptDrops(True)
 
-        self.single_tab = SingleVideoTab(settings, self)
-        self.playlist_tab = PlaylistTab(settings, self._palette, self)
+        # One pool for the whole app: the "at once" limit spans both pages, and
+        # anything past it waits in a single queue.
+        self.download_pool = DownloadPool(max_parallel=settings.max_parallel)
+        self.single_tab = SingleVideoTab(settings, self._palette, self.download_pool, self)
+        self.playlist_tab = PlaylistTab(settings, self._palette, self.download_pool, self)
         self.history_page = HistoryPage(self._history, self)
         self.settings_page = SettingsPage(settings, self)
 
@@ -226,7 +230,21 @@ class MainWindow(QMainWindow):
         sp.download_dir_changed.connect(self.playlist_tab.set_download_dir)
         sp.quality_changed.connect(self.single_tab.set_quality)
         sp.quality_changed.connect(self.playlist_tab.set_quality)
-        sp.parallel_changed.connect(self.playlist_tab.set_parallel)
+        sp.parallel_changed.connect(self._set_parallel)
+        self.single_tab.parallel_changed.connect(self._set_parallel)
+        self.playlist_tab.parallel_changed.connect(self._set_parallel)
+        # A playlist link pasted on the Video page is fetched and downloaded there.
+        self.single_tab.playlist_requested.connect(
+            lambda url: self.playlist_tab.open_url(url, download=True)
+        )
+
+    def _set_parallel(self, value: int) -> None:
+        """Keep every "at once" control and the shared pool on the same number."""
+        self.download_pool.set_max_parallel(value)
+        self.single_tab.set_parallel(value)
+        self.playlist_tab.set_parallel(value)
+        if self.settings_page.parallel_spin.value() != value:
+            self.settings_page.load()
 
     # ------------------------------------------------------------------
     # navigation
@@ -342,7 +360,8 @@ class MainWindow(QMainWindow):
             and self.tray is not None
             and self._settings.notify
             and not self.isActiveWindow()
-            and spec.title in ("Download complete", "Playlist finished", "Download failed")
+            and spec.title in ("Download complete", "Downloads finished", "Playlist finished",
+                               "Download failed")
         ):
             icon = {
                 "success": QSystemTrayIcon.MessageIcon.Information,
@@ -419,6 +438,7 @@ class MainWindow(QMainWindow):
 
     def _on_theme_applied(self) -> None:
         p = self._palette
+        self.single_tab.apply_palette(p)
         self.playlist_tab.apply_palette(p)
         self.sidebar.set_theme_hint(p.is_dark)
         app_icon = icons.app_icon(p.accent, p.bloom_b)
@@ -439,6 +459,14 @@ class MainWindow(QMainWindow):
             self.append_log(
                 "ffmpeg was not found — quality above 720p and audio extraction need it."
             )
+        runtime = describe_js_runtime()
+        if runtime:
+            self.append_log(f"JavaScript runtime for YouTube: {runtime}")
+            tip = self.ffmpeg_chip.toolTip()
+            line = f"JavaScript runtime: {runtime}"
+            self.ffmpeg_chip.setToolTip(f"{tip}\n\n{line}" if tip else line)
+        else:
+            self.append_log(JS_RUNTIME_HINT)
         self._style_ffmpeg_chip()
 
     def _style_ffmpeg_chip(self) -> None:
@@ -476,4 +504,6 @@ class MainWindow(QMainWindow):
             self.tray.hide()
         self.single_tab.shutdown()
         self.playlist_tab.shutdown()
+        self.download_pool.cancel_all()
+        self.download_pool.wait_for_done(3000)
         super().closeEvent(event)

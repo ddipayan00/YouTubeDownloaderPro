@@ -8,6 +8,7 @@ never repaint more than the pixels that changed.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -306,8 +307,11 @@ class SmoothScroller(QObject):
 # ----------------------------------------------------------------------
 # page transitions
 # ----------------------------------------------------------------------
-def fade_in(widget: QWidget, duration: int = 220, offset: int = 0) -> None:
-    """Fade (and optionally lift) a widget into view, then drop the effect."""
+def fade_in(widget: QWidget, duration: int = 220, offset: int = 0):
+    """Fade (and optionally lift) a widget into view, then drop the effect.
+
+    Returns the running animation group so a caller can stop it early.
+    """
     effect = QGraphicsOpacityEffect(widget)
     effect.setOpacity(0.0)
     widget.setGraphicsEffect(effect)
@@ -335,19 +339,45 @@ def fade_in(widget: QWidget, duration: int = 220, offset: int = 0) -> None:
 
     group.finished.connect(done)
     group.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+    return group
 
 
 class FadeStack(QStackedWidget):
-    """A stacked widget that cross-fades and slides pages in."""
+    """A stacked widget that fades pages in.
+
+    Pages are only faded, never slid: moving a page pushes it partly outside the
+    stack, where it overlapped the header and backdrop, and two quick switches
+    could leave it parked a few pixels off its slot. A switch also finishes the
+    previous fade first, so two effects never stack on one page.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fade = None
+        self._faded: QWidget | None = None
+
+    def _finish_fade(self) -> None:
+        if self._fade is not None:
+            # DeleteWhenStopped: the group may already be finished and deleted.
+            with contextlib.suppress(RuntimeError):
+                self._fade.stop()
+            self._fade = None
+        page = self._faded
+        if page is not None:
+            page.setGraphicsEffect(None)
+            page.setGeometry(self.contentsRect())
+            self._faded = None
 
     def set_current_animated(self, index: int) -> None:
+        self._finish_fade()
         if index == self.currentIndex() or not (0 <= index < self.count()):
             self.setCurrentIndex(index)
             return
         self.setCurrentIndex(index)
         page = self.currentWidget()
         if self.isVisible():
-            fade_in(page, duration=200, offset=14)
+            self._faded = page
+            self._fade = fade_in(page, duration=180)
 
 
 # ----------------------------------------------------------------------

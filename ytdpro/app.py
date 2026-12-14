@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
-from .core.engine import find_ffmpeg
+from .core.engine import describe_js_runtime, find_ffmpeg
 from .settings import APP, ORG, Settings
 from .ui.main_window import MainWindow
 
@@ -58,6 +58,12 @@ def run_self_test(app: QApplication) -> int:
     print(f"qt style     : {app.style().objectName()}")
     print(f"sections     : {window.section_names()}")
     print(f"ffmpeg       : {ffmpeg or 'NOT FOUND'}")
+    print(f"js runtime   : {describe_js_runtime() or 'none found'}")
+    try:
+        import yt_dlp_ejs  # noqa: F401  (the solver scripts must be in the build)
+    except ImportError:
+        print("self-test FAILED: yt-dlp-ejs is missing from this build", file=sys.stderr)
+        return 1
     if not ffmpeg:
         print("self-test FAILED: no ffmpeg available to this build", file=sys.stderr)
         return 1

@@ -74,6 +74,28 @@ class PlaylistModel(QAbstractTableModel):
     def clear(self) -> None:
         self.set_tasks([])
 
+    def append_tasks(self, tasks: list[DownloadTask]) -> None:
+        if not tasks:
+            return
+        first = len(self._tasks)
+        self.beginInsertRows(QModelIndex(), first, first + len(tasks) - 1)
+        for offset, task in enumerate(tasks):
+            self._tasks.append(task)
+            self._row_by_id[task.task_id] = first + offset
+        self.endInsertRows()
+
+    def remove_ids(self, task_ids: set[int]) -> None:
+        """Drop the given tasks from the list (callers keep running ones)."""
+        if not any(t.task_id in task_ids for t in self._tasks):
+            return
+        self.beginResetModel()
+        self._tasks = [t for t in self._tasks if t.task_id not in task_ids]
+        self._row_by_id = {task.task_id: row for row, task in enumerate(self._tasks)}
+        self.endResetModel()
+
+    def has_url(self, url: str) -> bool:
+        return any(t.url == url for t in self._tasks)
+
     def task_at(self, row: int) -> DownloadTask | None:
         return self._tasks[row] if 0 <= row < len(self._tasks) else None
 
@@ -120,6 +142,9 @@ class PlaylistModel(QAbstractTableModel):
             progress.total_bytes = task.progress.total_bytes
         task.progress = progress
         task.status = progress.status
+        if progress.title and not task.title:
+            task.title = progress.title
+            self.dataChanged.emit(self.index(row, COL_TITLE), self.index(row, COL_TITLE))
         self._emit_row(row)
 
     def set_status(self, task_id: int, status: TaskStatus, error: str = "") -> None:

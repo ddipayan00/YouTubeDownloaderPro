@@ -14,6 +14,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 
@@ -136,8 +138,9 @@ a = Analysis(
     ["run.py"],
     pathex=[],
     binaries=binaries,
-    datas=[],
-    hiddenimports=["yt_dlp.compat", "yt_dlp.utils", "yt_dlp.extractor"],
+    # yt-dlp-ejs: the JavaScript challenge solver yt-dlp hands to deno/node.
+    datas=collect_data_files("yt_dlp_ejs"),
+    hiddenimports=["yt_dlp.compat", "yt_dlp.utils", "yt_dlp.extractor", "yt_dlp_ejs"],
     hookspath=[],
     excludes=EXCLUDES,
     noarchive=False,

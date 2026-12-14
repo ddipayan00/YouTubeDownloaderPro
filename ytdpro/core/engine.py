@@ -6,7 +6,10 @@ and every long-running call takes a ``threading.Event`` so a caller can abort it
 
 from __future__ import annotations
 
+import functools
 import logging
+import os
+import re
 import shutil
 import sys
 import threading
@@ -48,6 +51,27 @@ BOT_CHECK_HINT = (
 )
 
 
+FORBIDDEN_HINT = (
+    "YouTube refused the video stream (HTTP 403 Forbidden), even after retrying with "
+    "fresh links. This is usually temporary: try again in a few minutes."
+)
+
+JS_RUNTIME_HINT = (
+    "No JavaScript runtime was found, so YouTube's player challenges cannot be solved: "
+    "some qualities may be missing and downloads are more likely to fail with HTTP 403. "
+    "Install Deno (https://deno.com) or Node.js and restart the app."
+)
+
+# How many times a download refused with HTTP 403 is retried from a fresh
+# extraction (new signed stream URLs), and the pause before each retry.
+FORBIDDEN_RETRIES = 2
+FORBIDDEN_BACKOFF_S = 2.0
+
+
+def is_forbidden(message: str) -> bool:
+    return bool(re.search(r"HTTP Error 403|403:? Forbidden", message, re.IGNORECASE))
+
+
 def explain_error(message: str, *, has_ffmpeg: bool) -> str:
     """Replace yt-dlp's opaque errors with the real cause when we know it."""
     if not has_ffmpeg and "Requested format is not available" in message:
@@ -55,6 +79,8 @@ def explain_error(message: str, *, has_ffmpeg: bool) -> str:
     lowered = message.lower()
     if "confirm you" in lowered and "not a bot" in lowered:
         return BOT_CHECK_HINT
+    if is_forbidden(message):
+        return FORBIDDEN_HINT if find_js_runtimes() else f"{FORBIDDEN_HINT} {JS_RUNTIME_HINT}"
     return message
 
 
@@ -95,6 +121,81 @@ def find_ffmpeg() -> str | None:
     return None
 
 
+# yt-dlp's runtime keys, most preferred first, and the executables for each.
+# Deno is first: it is yt-dlp's default and runs the solver sandboxed.
+_JS_RUNTIMES = (
+    ("deno", ("deno",)),
+    ("node", ("node", "nodejs")),
+    ("bun", ("bun",)),
+    ("quickjs", ("qjs", "quickjs")),
+)
+
+
+def _version_key(path: Path) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", path.name))
+
+
+def _js_search_dirs() -> list[Path]:
+    """Places a runtime is often installed that a desktop launcher's PATH misses.
+
+    An app started from a menu or dock does not read ~/.bashrc or ~/.zshrc, so
+    per-user installs (nvm, deno's and bun's installers, Homebrew) are invisible
+    to ``shutil.which`` there even though they work in a terminal.
+    """
+    home = Path.home()
+    dirs: list[Path] = []
+    for root in _candidate_roots():
+        dirs += [root / "bin", root]
+    dirs += [home / ".deno" / "bin", home / ".bun" / "bin", home / ".volta" / "bin",
+             home / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    nvm = Path(os.environ.get("NVM_DIR") or home / ".nvm") / "versions" / "node"
+    if nvm.is_dir():
+        dirs += [v / "bin" for v in sorted(nvm.iterdir(), key=_version_key, reverse=True)]
+    if sys.platform == "win32":
+        for var in ("ProgramFiles", "LOCALAPPDATA", "APPDATA"):
+            base = os.environ.get(var)
+            if base:
+                dirs += [Path(base) / "nodejs", Path(base) / "deno"]
+    return dirs
+
+
+@functools.lru_cache(maxsize=1)
+def find_js_runtimes() -> dict[str, dict]:
+    """Every JavaScript runtime yt-dlp can use, as its ``js_runtimes`` option.
+
+    yt-dlp only looks for Deno by default; enabling every runtime we can find
+    lets it solve YouTube's player challenges with Node, Bun or QuickJS too.
+    """
+    suffix = ".exe" if sys.platform == "win32" else ""
+    search = _js_search_dirs()
+    found: dict[str, dict] = {}
+    for key, names in _JS_RUNTIMES:
+        for name in names:
+            path = shutil.which(name)
+            if not path:
+                for folder in search:
+                    candidate = folder / f"{name}{suffix}"
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        path = str(candidate)
+                        break
+            if path:
+                found[key] = {"path": path}
+                break
+    return found
+
+
+def describe_js_runtime() -> str:
+    """'node (/path/to/node)' for the runtime yt-dlp will try first, or ''."""
+    runtimes = find_js_runtimes()
+    if not runtimes:
+        return ""
+    key, config = next(iter(runtimes.items()))
+    return f"{key} ({config['path']})"
+
+
+_js_hint_shown = threading.Event()
+
+
 class _YdlLogger:
     """Adapts yt-dlp's logger interface onto an optional callback."""
 
@@ -116,6 +217,12 @@ class _YdlLogger:
         self._emit(msg)
 
     def warning(self, msg: str) -> None:
+        if "No supported JavaScript runtime" in msg:
+            # yt-dlp repeats this on every request; say it once, in plain words.
+            if not _js_hint_shown.is_set():
+                _js_hint_shown.set()
+                self._emit(f"Warning: {JS_RUNTIME_HINT}")
+            return
         self._emit(f"Warning: {msg}")
 
     def error(self, msg: str) -> None:
@@ -157,7 +264,7 @@ def apply_extras(
 
 
 def _base_options(log_callback: LogCallback | None) -> dict:
-    return {
+    options = {
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -165,6 +272,11 @@ def _base_options(log_callback: LogCallback | None) -> dict:
         "ignoreerrors": False,
         "logger": _YdlLogger(log_callback),
     }
+    runtimes = find_js_runtimes()
+    if runtimes:
+        # A fresh dict per call: yt-dlp normalises the one it is given in place.
+        options["js_runtimes"] = {k: dict(v) for k, v in runtimes.items()}
+    return options
 
 
 def fetch_video_info(url: str, log_callback: LogCallback | None = None) -> dict:
@@ -257,6 +369,7 @@ def _build_progress(data: dict) -> Progress:
         eta=int(data.get("eta") or 0),
         format_note=info.get("format_note") or info.get("resolution") or "",
         filename=data.get("filename", ""),
+        title=info.get("title") or "",
     )
 
 
@@ -416,22 +529,46 @@ def download(
     options["postprocessor_hooks"] = [postprocessor_hook]
 
     check_cancelled()
-    try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(task.url, download=True)
-            if info:
-                requested = info.get("requested_downloads") or []
-                if requested:
-                    final_path = requested[0].get("filepath", "")
-                if not final_path:
-                    final_path = ydl.prepare_filename(info)
-    except DownloadCancelled:
-        raise
-    except Exception as exc:
-        # yt-dlp wraps a cancelled hook in its own DownloadError, so re-check.
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelled from exc
-        raise RuntimeError(explain_error(str(exc), has_ffmpeg=bool(find_ffmpeg()))) from exc
+    attempts = 1 + FORBIDDEN_RETRIES
+    for attempt in range(1, attempts + 1):
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(task.url, download=True)
+                if info:
+                    requested = info.get("requested_downloads") or []
+                    if requested:
+                        final_path = requested[0].get("filepath", "")
+                    if not final_path:
+                        final_path = ydl.prepare_filename(info)
+            break
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            # yt-dlp wraps a cancelled hook in its own DownloadError, so re-check.
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled from exc
+            if is_forbidden(str(exc)) and attempt < attempts:
+                # YouTube's signed stream URLs are sometimes refused outright; a
+                # fresh extraction hands out new ones and usually goes through.
+                if log_callback:
+                    log_callback(
+                        f"YouTube refused the stream (HTTP 403). Retrying with fresh "
+                        f"links ({attempt}/{FORBIDDEN_RETRIES})…"
+                    )
+                if on_progress:
+                    on_progress(Progress(status=TaskStatus.FETCHING))
+                _sleep_unless_cancelled(FORBIDDEN_BACKOFF_S * attempt, cancel_event)
+                continue
+            raise RuntimeError(
+                explain_error(str(exc), has_ffmpeg=bool(find_ffmpeg()))
+            ) from exc
 
     check_cancelled()
     return final_path
+
+
+def _sleep_unless_cancelled(seconds: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+    elif cancel_event.wait(seconds):
+        raise DownloadCancelled

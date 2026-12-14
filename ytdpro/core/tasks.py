@@ -46,6 +46,7 @@ class Progress:
     eta: int = 0  # seconds
     format_note: str = ""
     filename: str = ""
+    title: str = ""  # the video's title, once yt-dlp has resolved it
 
 
 @dataclass
@@ -57,6 +58,8 @@ class DownloadTask:
     duration: int = 0
     uploader: str = ""
     index: int = 0
+    playlist: str = ""  # title of the playlist this came from, if any
+    quality: str = ""  # quality label it was (or will be) downloaded at
     selected: bool = True
     status: TaskStatus = TaskStatus.QUEUED
     progress: Progress = field(default_factory=Progress)

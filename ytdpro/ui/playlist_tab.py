@@ -17,47 +17,29 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QSpinBox,
-    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.formats import preset_by_label
 from ..core.history import HistoryEntry
-from ..core.tasks import DownloadTask, Progress, TaskStatus
-from ..core.workers import DownloadPool, DownloadWorker, PlaylistFetchWorker
+from ..core.tasks import DownloadTask, TaskStatus
+from ..core.workers import DownloadPool, PlaylistFetchWorker
 from ..settings import MAX_PARALLEL, MIN_PARALLEL, Settings
-from . import icons, theme
-from .common import Card, button, elide, looks_like_url, make_menu
-from .effects import AnimatedProgressBar, SmoothScroller, ToastSpec
-from .playlist_model import (
-    COL_CHECK,
-    COL_ETA,
-    COL_INDEX,
-    COL_LENGTH,
-    COL_PROGRESS,
-    COL_SIZE,
-    COL_SPEED,
-    COL_STATUS,
-    COL_TITLE,
-    PlaylistModel,
-    ProgressDelegate,
-)
+from . import icons
+from .common import Card, button, elide, looks_like_url
+from .effects import AnimatedProgressBar, ToastSpec
+from .playlist_model import COL_TITLE, PlaylistModel, ProgressDelegate
 from .quality import QualityCombo
+from .queue import QueueController, QueueItem, fit_columns, make_queue_table, queue_menu
 from .theme import Palette
 from .widgets import ResponsiveRow, ToggleSwitch
 
 _INVALID_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-
-# Columns dropped, in order, as the table gets narrower: (column, min table width to show it)
-_RESPONSIVE_COLUMNS = ((COL_SIZE, 760), (COL_LENGTH, 700), (COL_ETA, 640), (COL_SPEED, 560),
-                       (COL_INDEX, 460))
 
 SUMMARY_INTERVAL_MS = 100
 
@@ -69,18 +51,24 @@ def safe_folder_name(name: str) -> str:
 
 
 class PlaylistTab(QWidget):
-    """Downloads playlist items concurrently, up to the user's parallel limit."""
+    """Lists playlists' videos and queues the ticked ones into the shared pool.
+
+    More playlists can be fetched while a run is going: their videos are added to
+    the list (and, if asked, to the queue) instead of replacing it.
+    """
 
     log_message = Signal(str)
     busy_changed = Signal(bool)
     status_message = Signal(str)
     toast = Signal(object)  # ToastSpec
     download_completed = Signal(object)  # HistoryEntry
+    parallel_changed = Signal(int)
 
-    def __init__(self, settings: Settings, palette: Palette, parent: QWidget | None = None) -> None:
+    def __init__(self, settings: Settings, palette: Palette, pool: DownloadPool | None = None,
+                 parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
-        self._pool = DownloadPool(max_parallel=settings.max_parallel)
+        self._pool = pool or DownloadPool(max_parallel=settings.max_parallel)
         self._meta_pool = QThreadPool()
         self._model = PlaylistModel(self)
         self._model.set_palette(palette)
@@ -90,13 +78,17 @@ class PlaylistTab(QWidget):
         self._proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._proxy.setDynamicSortFilter(False)
         self._delegate = ProgressDelegate(palette, self)
-        self._playlist_title = ""
-        self._running = False
-        self._paused_all = False
-        self._remaining = 0
-        self._run_tasks: list[DownloadTask] = []
-        self._run_preset_label = ""
+        self._playlists: list[str] = []
+        self._last_playlist = ""
+        self._fetch_queue: list[tuple[str, bool]] = []  # (url, download once fetched)
         self._fetch_worker: PlaylistFetchWorker | None = None
+        self._queue = QueueController(self._pool, self._model,
+                                      label=lambda t: str(t.index), parent=self)
+        self._queue.changed.connect(self._schedule_summary)
+        self._queue.busy_changed.connect(self._on_busy_changed)
+        self._queue.log.connect(self.log_message)
+        self._queue.completed.connect(self._on_task_completed)
+        self._queue.run_finished.connect(self._on_all_done)
 
         # Progress arrives from up to 8 workers ~8x a second each; recomputing
         # the summary on every one is wasted work. Coalesce into one tick.
@@ -108,7 +100,7 @@ class PlaylistTab(QWidget):
         self._build_ui()
         # Ticking a box changes the "n of m selected" line; coalesced like progress.
         self._model.dataChanged.connect(lambda *_: self._schedule_summary())
-        self._set_running(False)
+        self._refresh_controls()
         self._update_summary()
 
     # ------------------------------------------------------------------
@@ -125,7 +117,8 @@ class PlaylistTab(QWidget):
 
     def _build_source_card(self) -> Card:
         card = Card("Playlist link", subtitle="Every video is listed first, so you can pick "
-                    "exactly what to download.")
+                    "exactly what to download. Fetch more playlists any time: they are "
+                    "added to the list.")
         row = QHBoxLayout()
         row.setSpacing(8)
 
@@ -163,8 +156,9 @@ class PlaylistTab(QWidget):
         self.parallel_spin.setValue(self._settings.max_parallel)
         self.parallel_spin.setMinimumWidth(80)
         self.parallel_spin.setToolTip(
-            "How many videos download at the same time.\n"
-            "Higher is faster on a fast connection; too high can get you rate-limited."
+            "How many videos download at the same time, across the Video and Playlist pages.\n"
+            "Anything beyond this waits in the queue. Higher is faster on a fast connection;\n"
+            "too high can get you rate-limited."
         )
         self.parallel_spin.valueChanged.connect(self._on_parallel_changed)
 
@@ -187,7 +181,7 @@ class PlaylistTab(QWidget):
         first.add_field("Save to", folder, 1)
         card.add(first)
 
-        self.subfolder_check = ToggleSwitch("Put videos in a folder named after the playlist")
+        self.subfolder_check = ToggleSwitch("Put videos in a folder named after their playlist")
         self.subfolder_check.setChecked(self._settings.playlist_subfolder)
         self.subfolder_check.toggled.connect(self._on_subfolder_toggled)
         card.add(self.subfolder_check)
@@ -195,6 +189,8 @@ class PlaylistTab(QWidget):
         actions = ResponsiveRow(spacing=8)
         self.download_button = button("Download selected", icon="download", kind="Primary")
         self.download_button.setMinimumWidth(170)
+        self.download_button.setToolTip("Queue every ticked video that is not downloaded or "
+                                        "already queued")
         self.download_button.clicked.connect(self.start_downloads)
 
         self.pause_button = button("Pause all", icon="pause",
@@ -254,6 +250,10 @@ class PlaylistTab(QWidget):
         self.select_none_button = button(icon="select-none", kind="Ghost",
                                          tooltip="Clear the selection")
         self.select_none_button.clicked.connect(lambda: self._set_all_selected(False))
+        self.clear_button = button(icon="trash", kind="Ghost",
+                                   tooltip="Remove everything that is not downloading "
+                                           "from the list")
+        self.clear_button.clicked.connect(self.clear_list)
 
         tools = QWidget()
         tools_row = QHBoxLayout(tools)
@@ -262,48 +262,16 @@ class PlaylistTab(QWidget):
         tools_row.addWidget(self.filter_edit, 1)
         tools_row.addWidget(self.select_all_button)
         tools_row.addWidget(self.select_none_button)
+        tools_row.addWidget(self.clear_button)
 
         header.add(titles, 1)
         header.add(tools)
         card.add(header)
 
-        self.table = QTableView()
-        self.table.setObjectName("Queue")
+        self.table = make_queue_table(self._proxy, self._delegate)
         self.table.setMinimumHeight(240)
-        self.table.setModel(self._proxy)
-        self.table.setItemDelegateForColumn(COL_PROGRESS, self._delegate)
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.setWordWrap(False)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(38)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.installEventFilter(self)
-        SmoothScroller(self.table)
-
-        header_view = self.table.horizontalHeader()
-        header_view.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(COL_TITLE, QHeaderView.ResizeMode.Stretch)
-        header_view.setHighlightSections(False)
-        header_view.setMinimumSectionSize(30)
-        for column, width in (
-            (COL_CHECK, 36),
-            (COL_INDEX, 44),
-            (COL_LENGTH, 70),
-            (COL_STATUS, 110),
-            (COL_PROGRESS, 150),
-            (COL_SIZE, 80),
-            (COL_SPEED, 90),
-            (COL_ETA, 64),
-        ):
-            self.table.setColumnWidth(column, width)
         card.body().addWidget(self.table, 1)
 
         self.overall_progress = AnimatedProgressBar()
@@ -315,10 +283,7 @@ class PlaylistTab(QWidget):
     # ------------------------------------------------------------------
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self.table and event.type() == QEvent.Type.Resize:
-            width = event.size().width()
-            for column, min_width in _RESPONSIVE_COLUMNS:
-                self.table.setColumnHidden(column, width < min_width)
-            self.table.setColumnWidth(COL_PROGRESS, 150 if width >= 560 else 110)
+            fit_columns(self.table, event.size().width())
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------
@@ -339,17 +304,19 @@ class PlaylistTab(QWidget):
         self._settings.quality = label
 
     def set_quality(self, label: str) -> None:
-        if not self._running:
-            self.quality_combo.setCurrentText(label)
+        self.quality_combo.setCurrentText(label)
 
     def set_parallel(self, value: int) -> None:
         if value != self.parallel_spin.value():
+            self.parallel_spin.blockSignals(True)
             self.parallel_spin.setValue(value)
+            self.parallel_spin.blockSignals(False)
 
     def _on_parallel_changed(self, value: int) -> None:
         self._settings.max_parallel = value
         self._pool.set_max_parallel(value)
-        if self._running:
+        self.parallel_changed.emit(value)
+        if self._queue.busy:
             self.status_message.emit(f"Now downloading up to {value} at once.")
 
     def _on_subfolder_toggled(self, checked: bool) -> None:
@@ -377,10 +344,11 @@ class PlaylistTab(QWidget):
         if folder and folder != self.path_edit.text():
             self.path_edit.setText(folder)
 
-    def _destination(self) -> Path:
+    def _destination(self, playlist: str | None = None) -> Path:
         base = Path(self.path_edit.text())
-        if self.subfolder_check.isChecked() and self._playlist_title:
-            return base / safe_folder_name(self._playlist_title)
+        playlist = self._last_playlist if playlist is None else playlist
+        if self.subfolder_check.isChecked() and playlist:
+            return base / safe_folder_name(playlist)
         return base
 
     def _open_folder(self) -> None:
@@ -391,30 +359,30 @@ class PlaylistTab(QWidget):
 
     @property
     def is_busy(self) -> bool:
-        return self._running
+        return self._queue.busy
 
     def _retryable(self) -> list[DownloadTask]:
         return [t for t in self._model.tasks
-                if t.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)]
+                if t.status in (TaskStatus.FAILED, TaskStatus.CANCELLED)
+                and not self._queue.in_flight(t.task_id)]
 
-    def _set_running(self, running: bool) -> None:
-        self._running = running
+    def _refresh_controls(self) -> None:
+        busy = self._queue.busy
         has_tasks = bool(self._model.tasks)
-        self.download_button.setEnabled(not running and has_tasks)
-        self.cancel_button.setEnabled(running)
-        self.pause_button.setEnabled(running)
-        if not running:
-            self._paused_all = False
-            self._show_paused(False)
-        self.retry_button.setEnabled(not running and bool(self._retryable()))
-        self.fetch_button.setEnabled(not running)
-        self.url_edit.setReadOnly(running)
-        self.quality_combo.setEnabled(not running)
-        self.browse_button.setEnabled(not running)
-        self.subfolder_check.setEnabled(not running)
-        self.select_all_button.setEnabled(not running and has_tasks)
-        self.select_none_button.setEnabled(not running and has_tasks)
-        self.busy_changed.emit(running)
+        self.download_button.setEnabled(has_tasks)
+        self.cancel_button.setEnabled(busy)
+        self.pause_button.setEnabled(busy)
+        self._show_paused(self._queue.all_paused)
+        self.retry_button.setEnabled(bool(self._retryable()))
+        self.select_all_button.setEnabled(has_tasks)
+        self.select_none_button.setEnabled(has_tasks)
+        self.clear_button.setEnabled(
+            any(not self._queue.in_flight(t.task_id) for t in self._model.tasks)
+        )
+
+    def _on_busy_changed(self, busy: bool) -> None:
+        self._refresh_controls()
+        self.busy_changed.emit(busy)
 
     def _schedule_summary(self) -> None:
         if not self._summary_timer.isActive():
@@ -446,25 +414,30 @@ class PlaylistTab(QWidget):
             parts.append(f"{failed} failed")
         if cancelled:
             parts.append(f"{cancelled} cancelled")
+        queued = sum(1 for t in tasks if t.status is TaskStatus.QUEUED
+                     and self._queue.in_flight(t.task_id))
+        if queued:
+            parts.insert(2, f"{queued} queued")
         self.summary_label.setText("  ·  ".join(parts))
+        self._refresh_controls()
 
         # Measure the bar against the videos in this run, not every row loaded:
         # picking 2 of 100 videos should still be able to reach 100%.
-        tracked = self._run_tasks or [t for t in tasks if t.selected] or tasks
+        tracked = self._queue.run_tasks or [t for t in tasks if t.selected] or tasks
         total_percent = sum(
             100.0 if t.status is TaskStatus.COMPLETED else t.progress.percent for t in tracked
         )
         self.overall_progress.set_percent(total_percent / len(tracked))
 
-    def open_url(self, url: str, fetch: bool = True) -> None:
-        """Load a link from elsewhere (drag-and-drop, clipboard) and fetch it."""
-        if self._running:
-            self.toast.emit(ToastSpec("warning", "Downloads are running",
-                                      "Finish or cancel them before loading another playlist."))
+    def open_url(self, url: str, fetch: bool = True, download: bool = False) -> None:
+        """Load a link from elsewhere (drag-and-drop, clipboard, the Video page).
+
+        With ``download`` every video of the playlist is queued once it is fetched.
+        """
+        if not fetch:
+            self.url_edit.setText(url)
             return
-        self.url_edit.setText(url)
-        if fetch:
-            self.fetch_playlist()
+        self._request_fetch(url, download)
 
     # ------------------------------------------------------------------
     # fetching
@@ -481,57 +454,118 @@ class PlaylistTab(QWidget):
                                       "It should start with http:// or https://."))
             self.url_edit.setFocus()
             return
+        self._request_fetch(url, False)
 
+    def _request_fetch(self, url: str, download: bool) -> None:
+        """Fetch playlists one after another; links that arrive meanwhile wait."""
+        self._fetch_queue.append((url, download))
+        if self._fetch_worker is None:
+            self._fetch_next()
+        else:
+            self.status_message.emit("Playlist will be fetched after the current one.")
+
+    def _fetch_next(self) -> None:
+        if not self._fetch_queue:
+            return
+        url, download = self._fetch_queue.pop(0)
+        self.url_edit.setText(url)
         self.fetch_button.setEnabled(False)
         self.fetch_button.setText("Fetching…")
-        self.queue_title.setText("Fetching playlist…")
-        self.overall_progress.set_tone("accent")
-        self.overall_progress.set_busy(True)
+        if not self._model.tasks:
+            self.queue_title.setText("Fetching playlist…")
+        if not self._queue.busy:
+            self.overall_progress.set_tone("accent")
+            self.overall_progress.set_busy(True)
         self.status_message.emit("Fetching playlist contents…")
 
         worker = PlaylistFetchWorker(url)
-        worker.signals.ready.connect(self._on_playlist_ready)
+        worker.signals.ready.connect(
+            lambda title, tasks, download=download: self._on_playlist_ready(title, tasks,
+                                                                            download)
+        )
         worker.signals.failed.connect(self._on_playlist_failed)
         worker.signals.message.connect(self.log_message)
         self._fetch_worker = worker
         self._meta_pool.start(worker)
 
     def _fetch_done(self) -> None:
+        self._fetch_worker = None
         self.fetch_button.setText("Fetch")
-        self.fetch_button.setEnabled(not self._running)
+        self.fetch_button.setEnabled(True)
         self.overall_progress.set_busy(False)
+        QTimer.singleShot(0, self._fetch_next)
 
-    @Slot(str, object)
-    def _on_playlist_ready(self, title: str, tasks: list[DownloadTask]) -> None:
+    def _update_queue_title(self) -> None:
+        count = len(self._model.tasks)
+        if not count:
+            self.queue_title.setText("No playlist loaded")
+            self.queue_title.setToolTip("")
+        elif len(self._playlists) == 1:
+            title = self._playlists[0]
+            self.queue_title.setText(f"{elide(title, 60)}  ·  {count} videos")
+            self.queue_title.setToolTip(title)
+        else:
+            self.queue_title.setText(f"{len(self._playlists)} playlists  ·  {count} videos")
+            self.queue_title.setToolTip("\n".join(self._playlists))
+
+    def _on_playlist_ready(self, title: str, tasks: list[DownloadTask],
+                           download: bool = False) -> None:
         self._fetch_done()
-        self._playlist_title = title
-        self._run_tasks = []
-        self._model.set_tasks(tasks)
-        self.filter_edit.clear()
-        self.queue_title.setText(f"{elide(title, 60)}  ·  {len(tasks)} videos")
-        self.queue_title.setToolTip(title)
-        self._set_running(False)
+        fresh = [t for t in tasks if not self._model.has_url(t.url)]
+        for task in fresh:
+            task.playlist = title
+        self._last_playlist = title
+        if title not in self._playlists:
+            self._playlists.append(title)
+        self._model.append_tasks(fresh)
+        self._update_queue_title()
+        self._refresh_controls()
         self._update_summary()
-        self.status_message.emit(f"Loaded {len(tasks)} videos.")
+        if len(fresh) == len(tasks):
+            self.status_message.emit(f"Loaded {len(tasks)} videos.")
+        else:
+            self.status_message.emit(f"Added {len(fresh)} new videos "
+                                     f"({len(tasks) - len(fresh)} were already listed).")
         self.log_message.emit(f"Playlist '{title}' resolved with {len(tasks)} videos.")
+        if download and fresh:
+            self._run(fresh)
+        if self._fetch_queue or self._fetch_worker is not None:
+            return
+        if not download and self._queue.busy and fresh:
+            self.toast.emit(ToastSpec("info", "Playlist added",
+                                      f"{len(fresh)} videos listed. Tick them and press "
+                                      "Download selected to queue them too."))
 
     @Slot(str)
     def _on_playlist_failed(self, error: str) -> None:
         self._fetch_done()
-        self.queue_title.setText("No playlist loaded")
+        self._update_queue_title()
         self.status_message.emit("Could not read that playlist.")
         self.log_message.emit(f"Playlist error: {error}")
         self.toast.emit(ToastSpec("error", "Could not read that playlist", elide(error, 220)))
+
+    @Slot()
+    def clear_list(self) -> None:
+        """Drop every row that is not queued or downloading."""
+        keep = [t for t in self._model.tasks if self._queue.in_flight(t.task_id)]
+        self._model.remove_ids({t.task_id for t in self._model.tasks} - {t.task_id
+                                                                        for t in keep})
+        self._playlists = [p for p in self._playlists if any(t.playlist == p for t in keep)]
+        self._update_queue_title()
+        self._refresh_controls()
+        self._update_summary()
 
     # ------------------------------------------------------------------
     # downloading
     # ------------------------------------------------------------------
     @Slot()
     def start_downloads(self) -> None:
-        pending = self._model.pending_tasks()
+        pending = [t for t in self._model.pending_tasks()
+                   if not self._queue.in_flight(t.task_id)]
         if not pending:
-            self.toast.emit(ToastSpec("info", "Nothing to download",
-                                      "Tick at least one video that has not finished yet."))
+            self.toast.emit(ToastSpec("info", "Nothing new to download",
+                                      "Tick at least one video that is not downloaded "
+                                      "or queued yet."))
             return
         self._run(pending)
 
@@ -552,46 +586,31 @@ class PlaylistTab(QWidget):
             )
             return
 
-        destination = self._destination()
         preset = preset_by_label(self.quality_combo.currentText())
-        self._run_preset_label = preset.label
-        pending_ids = {t.task_id for t in pending}
-        self._model.reset_pending(only=pending_ids)
-        self._run_tasks = list(pending)
-        self._remaining = len(pending)
-        self._pool.set_max_parallel(self.parallel_spin.value())
-        self._set_running(True)
-        self.status_message.emit(
-            f"Downloading {len(pending)} videos, {self.parallel_spin.value()} at a time…"
-        )
-        self.log_message.emit(
-            f"Queued {len(pending)} videos into {destination} "
-            f"[{preset.label}, parallel={self.parallel_spin.value()}]"
-        )
-
         numbered = self.subfolder_check.isChecked()
-        extras = self._settings.download_extras()
+        items = []
         for task in pending:
             # Each item is downloaded on its own, so yt-dlp cannot fill in
             # %(playlist_index)s -- bake the position we resolved into the name.
             template = (
                 f"{task.index:03d} - %(title)s.%(ext)s" if numbered else "%(title)s.%(ext)s"
             )
-            worker = DownloadWorker(
-                task, destination, preset, output_template=template, extras=extras
-            )
-            worker.signals.started.connect(self._on_task_started)
-            worker.signals.progress.connect(self._on_task_progress)
-            worker.signals.finished.connect(self._on_task_finished)
-            worker.signals.failed.connect(self._on_task_failed)
-            worker.signals.cancelled.connect(self._on_task_cancelled)
-            worker.signals.message.connect(self._on_task_message)
-            self._pool.submit(worker)
+            items.append(QueueItem(task, self._destination(task.playlist), preset, template))
+        added = self._queue.enqueue(items, extras=self._settings.download_extras())
+        slots = self._pool.max_parallel
+        self.status_message.emit(
+            f"Queued {added} videos, up to {slots} downloading at a time…"
+        )
+        self.log_message.emit(
+            f"Queued {added} videos into {self._destination()} "
+            f"[{preset.label}, parallel={slots}]"
+        )
+        self._refresh_controls()
         self._update_summary()
 
     @property
     def is_paused(self) -> bool:
-        return self._running and self._paused_all
+        return self._queue.all_paused
 
     def _show_paused(self, paused: bool) -> None:
         self.pause_button.setText("Resume all" if paused else "Pause all")
@@ -599,110 +618,39 @@ class PlaylistTab(QWidget):
 
     @Slot()
     def toggle_pause(self) -> None:
-        """Pause every download in the run (queued ones wait too), or resume them."""
-        if not self._running:
+        """Pause every playlist download (queued ones wait too), or resume them."""
+        if not self._queue.busy:
             return
-        self._paused_all = not self._paused_all
-        if self._paused_all:
-            self._pool.pause_all()
-            self.overall_progress.set_tone("warning")
-            self.status_message.emit("Downloads paused.")
-            self.log_message.emit("Paused all downloads.")
-        else:
-            self._pool.resume_all()
-            for task in self._run_tasks:
-                self._mark_resumed(task)
-            self.overall_progress.set_tone("accent")
-            self.status_message.emit("Resuming downloads…")
-            self.log_message.emit("Resumed all downloads.")
-        self._show_paused(self._paused_all)
+        paused = self._queue.toggle_pause()
+        self.overall_progress.set_tone("warning" if paused else "accent")
+        self.status_message.emit("Downloads paused." if paused else "Resuming downloads…")
+        self.log_message.emit("Paused all downloads." if paused else "Resumed all downloads.")
+        self._show_paused(paused)
         self._schedule_summary()
-
-    def _mark_resumed(self, task: DownloadTask) -> None:
-        if task.status is TaskStatus.PAUSED:
-            self._model.set_status(task.task_id, TaskStatus.DOWNLOADING)
-
-    def _pause_task(self, task: DownloadTask) -> None:
-        self._pool.pause(task.task_id)
-        self.log_message.emit(f"[{task.index}] Paused.")
-
-    def _resume_task(self, task: DownloadTask) -> None:
-        self._pool.resume(task.task_id)
-        self._mark_resumed(task)
-        self.log_message.emit(f"[{task.index}] Resumed.")
-        # Resuming one video out of a paused run means the run is no longer all-paused.
-        if self._paused_all:
-            self._paused_all = False
-            self._show_paused(False)
-            self.overall_progress.set_tone("accent")
 
     @Slot()
     def cancel_all(self) -> None:
-        self._pool.cancel_all()
+        self._queue.cancel_all()
         self.status_message.emit("Cancelling remaining downloads…")
         self.log_message.emit("Cancel requested for all queued downloads.")
 
-    @Slot(int)
-    def _on_task_started(self, task_id: int) -> None:
-        self._model.set_status(task_id, TaskStatus.FETCHING)
-        self._schedule_summary()
-
-    @Slot(int, object)
-    def _on_task_progress(self, task_id: int, progress: Progress) -> None:
-        if progress.status is TaskStatus.DOWNLOADING and self._pool.is_paused(task_id):
-            return  # a last update raced the pause; keep the row on "Paused"
-        self._model.update_progress(task_id, progress)
-        self._schedule_summary()
-
-    @Slot(int, str)
-    def _on_task_message(self, task_id: int, line: str) -> None:
-        task = self._model.task_by_id(task_id)
-        prefix = f"[{task.index}] " if task else ""
-        self.log_message.emit(f"{prefix}{line}")
-
-    @Slot(int, str)
-    def _on_task_finished(self, task_id: int, path: str) -> None:
-        task = self._model.task_by_id(task_id)
-        if task is not None:
-            task.output_path = path
-            size = task.progress.total_bytes
-            if path and Path(path).is_file():
-                size = Path(path).stat().st_size
-            self.download_completed.emit(
-                HistoryEntry(
-                    title=task.display_title,
-                    url=task.url,
-                    path=path,
-                    quality=self._run_preset_label,
-                    size_bytes=size,
-                )
+    def _on_task_completed(self, task: DownloadTask, path: str) -> None:
+        size = task.progress.total_bytes
+        if path and Path(path).is_file():
+            size = Path(path).stat().st_size
+        self.download_completed.emit(
+            HistoryEntry(
+                title=task.display_title,
+                url=task.url,
+                path=path,
+                quality=task.quality,
+                size_bytes=size,
             )
-        self._model.set_status(task_id, TaskStatus.COMPLETED)
-        self.log_message.emit(f"Completed: {path}")
-        self._task_done(task_id)
+        )
 
-    @Slot(int, str)
-    def _on_task_failed(self, task_id: int, error: str) -> None:
-        self._model.set_status(task_id, TaskStatus.FAILED, error)
-        self.log_message.emit(f"Failed: {error}")
-        self._task_done(task_id)
-
-    @Slot(int)
-    def _on_task_cancelled(self, task_id: int) -> None:
-        self._model.set_status(task_id, TaskStatus.CANCELLED)
-        self._task_done(task_id)
-
-    def _task_done(self, task_id: int) -> None:
-        self._pool.release(task_id)
-        self._remaining = max(0, self._remaining - 1)
-        self._schedule_summary()
-        if self._remaining == 0:
-            self._on_all_done()
-
-    def _on_all_done(self) -> None:
-        self._set_running(False)
+    def _on_all_done(self, run: list[DownloadTask]) -> None:
+        self._refresh_controls()
         self._update_summary()
-        run = self._run_tasks
         done = sum(1 for t in run if t.status is TaskStatus.COMPLETED)
         failed = sum(1 for t in run if t.status is TaskStatus.FAILED)
         cancelled = sum(1 for t in run if t.status is TaskStatus.CANCELLED)
@@ -739,36 +687,8 @@ class PlaylistTab(QWidget):
         task = self._task_at_proxy(self.table.indexAt(position))
         if task is None:
             return
-
-        menu = make_menu(self)
-        colour = theme.current().text_muted
-        if task.status.is_running or (task.status is TaskStatus.QUEUED and self._running):
-            if self._pool.is_paused(task.task_id):
-                menu.addAction(icons.icon("play", colour, 16), "Resume this download",
-                               lambda: self._resume_task(task))
-            else:
-                menu.addAction(icons.icon("pause", colour, 16), "Pause this download",
-                               lambda: self._pause_task(task))
-            menu.addAction(icons.icon("stop", colour, 16), "Cancel this download",
-                           lambda: self._pool.cancel(task.task_id))
-        menu.addAction(icons.icon("copy", colour, 16), "Copy video link",
-                       lambda: QGuiApplication.clipboard().setText(task.url))
-        menu.addAction(icons.icon("open", colour, 16), "Open in browser",
-                       lambda: QDesktopServices.openUrl(QUrl(task.url)))
-        if task.output_path:
-            menu.addAction(
-                icons.icon("folder", colour, 16),
-                "Show in folder",
-                lambda: QDesktopServices.openUrl(
-                    QUrl.fromLocalFile(str(Path(task.output_path).parent))
-                ),
-            )
-        if task.error:
-            menu.addSeparator()
-            menu.addAction(icons.icon("error", colour, 16), "Copy error",
-                           lambda: QGuiApplication.clipboard().setText(task.error))
+        menu = queue_menu(self, self._queue, task, retry=lambda t: self._run([t]))
         menu.exec(self.table.viewport().mapToGlobal(position))
 
     def shutdown(self) -> None:
-        self._pool.cancel_all()
-        self._pool.wait_for_done(3000)
+        self._queue.cancel_all()

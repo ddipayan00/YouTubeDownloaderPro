@@ -55,8 +55,15 @@ class DownloadWorker(QRunnable):
         self.concurrent_fragments = concurrent_fragments
         self.output_template = output_template
         self._last_emit = 0.0
+        self.priority = 0
+        # A worker paused before it got a thread "parks": it gives the slot back
+        # so other queued downloads can use it, and the pool re-queues it on resume.
+        self._park_lock = threading.Lock()
+        self.parked = False
+        self.started = False
         # Python keeps the reference (DownloadPool._workers), so Qt must not
-        # delete the C++ object out from under a later cancel() call.
+        # delete the C++ object out from under a later cancel() call. That also
+        # lets a parked worker be started again.
         self.setAutoDelete(False)
 
     def cancel(self) -> None:
@@ -87,22 +94,21 @@ class DownloadWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         task_id = self.task.task_id
-        # A task cancelled while still queued never starts work.
-        if self.cancel_event.is_set():
+        # Checked under the lock DownloadPool.cancel/resume take, so a cancel or
+        # resume that races this start is never lost.
+        with self._park_lock:
+            cancelled = self.cancel_event.is_set()
+            # Paused before it got a thread: park instead of holding the slot,
+            # so a paused queue never blocks downloads queued behind it.
+            parked = not cancelled and self.pause_event.is_set()
+            self.parked = parked
+            self.started = not cancelled and not parked
+        if cancelled:
+            # A task cancelled while still queued never starts work.
             self.signals.cancelled.emit(task_id)
             return
-
-        # Paused before it got a thread: hold here rather than start transferring.
-        try:
-            engine.wait_while_paused(
-                self.pause_event,
-                self.cancel_event,
-                on_paused=lambda: self.signals.progress.emit(
-                    task_id, Progress(status=TaskStatus.PAUSED)
-                ),
-            )
-        except engine.DownloadCancelled:
-            self.signals.cancelled.emit(task_id)
+        if parked:
+            self.signals.progress.emit(task_id, Progress(status=TaskStatus.PAUSED))
             return
 
         self.signals.started.emit(task_id)
@@ -177,10 +183,12 @@ class VideoInfoWorker(QRunnable):
 
 
 class DownloadPool:
-    """A thread pool whose width is the user's 'max parallel downloads' setting.
+    """One queue for every download in the app, ``max_parallel`` running at once.
 
-    Workers submitted beyond the current width wait in the pool's queue, so a
-    500-video playlist can be queued at once without spawning 500 threads.
+    The Video and Playlist pages share a single pool, so the limit holds across
+    both: anything submitted beyond it waits its turn as "Queued". Higher
+    ``priority`` work is started first (single videos jump ahead of a long
+    playlist backlog); equal priorities run first-in, first-out.
     """
 
     def __init__(self, max_parallel: int = 3) -> None:
@@ -200,40 +208,68 @@ class DownloadPool:
     def active_count(self) -> int:
         return self._pool.activeThreadCount()
 
-    def submit(self, worker: DownloadWorker) -> None:
+    def submit(self, worker: DownloadWorker, priority: int = 0) -> None:
+        worker.priority = priority
         self._workers[worker.task.task_id] = worker
-        self._pool.start(worker)
+        self._pool.start(worker, priority)
+
+    def has(self, task_id: int) -> bool:
+        return task_id in self._workers
 
     def cancel(self, task_id: int) -> None:
         worker = self._workers.get(task_id)
-        if worker is not None:
-            worker.cancel()
+        if worker is None:
+            return
+        worker.cancel()
+        with worker._park_lock:
+            parked, worker.parked = worker.parked, False
+        if parked:
+            # It holds no thread, so nothing else will report the cancel.
+            worker.signals.cancelled.emit(task_id)
+
+    def cancel_many(self, task_ids) -> None:
+        for task_id in list(task_ids):
+            self.cancel(task_id)
 
     def cancel_all(self) -> None:
-        for worker in self._workers.values():
-            worker.cancel()
+        self.cancel_many(list(self._workers))
 
     def pause(self, task_id: int) -> None:
         worker = self._workers.get(task_id)
         if worker is not None:
             worker.pause()
 
+    def pause_many(self, task_ids) -> None:
+        for task_id in list(task_ids):
+            self.pause(task_id)
+
     def resume(self, task_id: int) -> None:
         worker = self._workers.get(task_id)
-        if worker is not None:
-            worker.resume()
+        if worker is None:
+            return
+        worker.resume()
+        with worker._park_lock:
+            parked, worker.parked = worker.parked, False
+        if parked:
+            self._pool.start(worker, worker.priority)
+
+    def resume_many(self, task_ids) -> None:
+        for task_id in list(task_ids):
+            self.resume(task_id)
 
     def pause_all(self) -> None:
-        for worker in self._workers.values():
-            worker.pause()
+        self.pause_many(list(self._workers))
 
     def resume_all(self) -> None:
-        for worker in self._workers.values():
-            worker.resume()
+        self.resume_many(list(self._workers))
 
     def is_paused(self, task_id: int) -> bool:
         worker = self._workers.get(task_id)
         return worker is not None and worker.is_paused
+
+    def is_started(self, task_id: int) -> bool:
+        worker = self._workers.get(task_id)
+        return worker is not None and worker.started
 
     @property
     def any_paused(self) -> bool:

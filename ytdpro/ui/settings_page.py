@@ -133,8 +133,9 @@ class SettingsPage(QWidget):
         self.parallel_spin.setRange(MIN_PARALLEL, MAX_PARALLEL)
         self.parallel_spin.setMinimumWidth(90)
         self.parallel_spin.valueChanged.connect(self._on_parallel)
-        card.add(setting_row("Parallel downloads",
-                             "How many playlist videos download at the same time.",
+        card.add(setting_row("Simultaneous downloads",
+                             "How many videos download at once, across the Video and Playlist "
+                             "pages. The rest wait in the queue.",
                              self.parallel_spin))
         card.add(separator())
 
