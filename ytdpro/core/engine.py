@@ -20,6 +20,7 @@ from pathlib import Path
 
 import yt_dlp
 
+from .bandwidth import GOVERNOR
 from .formats import QualityPreset
 from .tasks import DownloadTask, Progress, TaskStatus
 
@@ -328,11 +329,11 @@ class _YdlLogger:
 class DownloadExtras:
     """Optional, user-controlled additions to every download.
 
-    ``rate_limit_kib`` of 0 means unlimited. Metadata and subtitle embedding are
-    ffmpeg post-processing steps, so they quietly do nothing without ffmpeg.
+    Metadata and subtitle embedding are ffmpeg post-processing steps, so they
+    quietly do nothing without ffmpeg. (The speed limit is not here: it is one
+    total shared by every download, see :mod:`ytdpro.core.bandwidth`.)
     """
 
-    rate_limit_kib: int = 0
     embed_metadata: bool = False
     embed_subtitles: bool = False
     subtitle_langs: tuple[str, ...] = ("en", "en-US", "en-GB")
@@ -342,8 +343,6 @@ def apply_extras(
     options: dict, extras: DownloadExtras, *, audio_only: bool, has_ffmpeg: bool
 ) -> dict:
     """Merge :class:`DownloadExtras` into a yt-dlp option dict (returns the same dict)."""
-    if extras.rate_limit_kib > 0:
-        options["ratelimit"] = extras.rate_limit_kib * 1024
     postprocessors = list(options.get("postprocessors") or [])
     if has_ffmpeg and extras.embed_subtitles and not audio_only:
         options["writesubtitles"] = True
@@ -595,8 +594,14 @@ def download(
     concurrent_fragments: int = 4,
     output_template: str = "%(title)s.%(ext)s",
     extras: DownloadExtras | None = None,
+    throttle: Callable[[int, Callable[[], bool]], float] | None = None,
 ) -> str:
     """Download one video. Returns the final file path.
+
+    ``throttle(downloaded_bytes, should_stop)`` is called for every block and
+    may sleep to hold the download to its share of the bandwidth. By default
+    this process's own :data:`~ytdpro.core.bandwidth.GOVERNOR` decides; a child
+    process passes the cap its parent hands it instead.
 
     Raises :class:`DownloadCancelled` if ``cancel_event`` is set part-way through.
     While ``pause_event`` is set the download holds still (see :func:`wait_while_paused`).
@@ -609,11 +614,20 @@ def download(
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelled
 
+    def stopping() -> bool:
+        return bool((cancel_event is not None and cancel_event.is_set())
+                    or (pause_event is not None and pause_event.is_set()))
+
     def progress_hook(data: dict) -> None:
         check_cancelled()
         status = data.get("status")
         if status == "downloading":
             wait_while_paused(pause_event, cancel_event, on_paused=_announce_pause)
+            # Hold this download to its fair share of the bandwidth. yt-dlp
+            # calls the hook on the thread doing the transfer, so sleeping here
+            # slows exactly that transfer (each fragment thread of an HLS one).
+            limit(int(data.get("downloaded_bytes") or 0), stopping)
+            check_cancelled()
         if status == "downloading" and on_progress:
             last[0] = _build_progress(data)
             on_progress(last[0])
@@ -661,6 +675,25 @@ def download(
     options["postprocessor_hooks"] = [postprocessor_hook]
 
     check_cancelled()
+    flow = GOVERNOR.open() if throttle is None else None
+    limit = flow.report if flow is not None else throttle
+    try:
+        return _download_attempts(task, options, final_path, cancel_event, on_progress,
+                                  log_callback)
+    finally:
+        if flow is not None:
+            GOVERNOR.close(flow)
+
+
+def _download_attempts(
+    task: DownloadTask,
+    options: dict,
+    final_path: str,
+    cancel_event: threading.Event | None,
+    on_progress: ProgressCallback | None,
+    log_callback: LogCallback | None,
+) -> str:
+    """Run the download, retrying with fresh links when YouTube answers 403."""
     attempts = 1 + FORBIDDEN_RETRIES
     for attempt in range(1, attempts + 1):
         try:
@@ -689,7 +722,8 @@ def download(
                 explain_error(str(exc), has_ffmpeg=bool(find_ffmpeg()))
             ) from exc
 
-    check_cancelled()
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled
     return final_path
 
 

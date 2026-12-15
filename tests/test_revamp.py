@@ -20,10 +20,11 @@ class TestDownloadExtras:
         options = apply_extras({}, DownloadExtras(), audio_only=False, has_ffmpeg=True)
         assert options == {}
 
-    def test_rate_limit_is_in_bytes(self):
-        options = apply_extras({}, DownloadExtras(rate_limit_kib=512), audio_only=False,
-                               has_ffmpeg=False)
-        assert options["ratelimit"] == 512 * 1024
+    def test_no_per_download_rate_limit(self):
+        # The limit is a shared total enforced by the bandwidth governor, because
+        # yt-dlp applies its own "ratelimit" per fragment thread.
+        assert "ratelimit" not in apply_extras({}, DownloadExtras(), audio_only=False,
+                                               has_ffmpeg=False)
 
     def test_metadata_needs_ffmpeg(self):
         extras = DownloadExtras(embed_metadata=True)

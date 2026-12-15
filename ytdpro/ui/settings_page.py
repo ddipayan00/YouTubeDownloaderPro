@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..core.bandwidth import GOVERNOR
 from ..core.engine import COOKIE_BROWSERS, find_ffmpeg, set_cookie_source
 from ..settings import MAX_PARALLEL, MIN_PARALLEL, THEME_MODES, Settings
 from . import theme
@@ -150,8 +151,10 @@ class SettingsPage(QWidget):
         self.speed_spin.setSpecialValueText("Unlimited")
         self.speed_spin.setMinimumWidth(140)
         self.speed_spin.valueChanged.connect(self._on_speed)
-        card.add(setting_row("Speed limit", "Per download. Keep some bandwidth for everything "
-                             "else. Applies to downloads started after the change.",
+        card.add(setting_row("Total speed limit",
+                             "For all downloads together, shared equally between the ones "
+                             "running. Applies straight away, also to running downloads. "
+                             "Unlimited still shares your connection fairly.",
                              self.speed_spin))
         card.add(separator())
 
@@ -332,6 +335,7 @@ class SettingsPage(QWidget):
     def _on_speed(self, value: int) -> None:
         if not self._loading:
             self._settings.speed_limit_kib = value
+            GOVERNOR.set_total_limit(value * 1024)
 
     def _on_metadata(self, on: bool) -> None:
         if not self._loading:

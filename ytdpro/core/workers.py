@@ -1,8 +1,10 @@
 """Qt-side concurrency: runnables that drive the engine off the GUI thread.
 
-Every blocking yt-dlp call happens inside a ``QRunnable`` on a ``QThreadPool``.
-Results travel back as signals, which Qt delivers on the GUI thread, so no widget
-is ever touched from a worker.
+Every yt-dlp call runs in a child process (:mod:`ytdpro.core.child`), driven by
+a ``QRunnable`` on a ``QThreadPool`` that only relays its messages. So yt-dlp
+never competes with the window for Python's interpreter lock. Results travel
+back as signals, which Qt delivers on the GUI thread, so no widget is ever
+touched from a worker.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal, Slot
 
-from . import engine
+from . import child, engine
 from .formats import QualityPreset
 from .tasks import DownloadTask, Progress, TaskStatus
 
@@ -31,7 +33,13 @@ class DownloadSignals(QObject):
 
 
 class DownloadWorker(QRunnable):
-    """Downloads one task, reporting progress through :class:`DownloadSignals`."""
+    """Downloads one task, reporting progress through :class:`DownloadSignals`.
+
+    The download itself runs in a child process; set ``in_process`` to run it
+    on this thread instead (tests that fake the engine do).
+    """
+
+    in_process = False
 
     def __init__(
         self,
@@ -52,6 +60,7 @@ class DownloadWorker(QRunnable):
         self.preset = preset
         self.cancel_event = cancel_event or threading.Event()
         self.pause_event = threading.Event()  # set = paused
+        self.kill_event = threading.Event()  # set = the app is quitting: stop now
         self.concurrent_fragments = concurrent_fragments
         self.output_template = output_template
         self._last_emit = 0.0
@@ -68,6 +77,10 @@ class DownloadWorker(QRunnable):
 
     def cancel(self) -> None:
         self.cancel_event.set()
+
+    def kill(self) -> None:
+        self.cancel_event.set()
+        self.kill_event.set()
 
     def pause(self) -> None:
         self.pause_event.set()
@@ -90,6 +103,29 @@ class DownloadWorker(QRunnable):
 
     def _on_log(self, line: str) -> None:
         self.signals.message.emit(self.task.task_id, line)
+
+    def _download(self) -> str:
+        args = dict(
+            task=self.task,
+            destination=self.destination,
+            preset=self.preset,
+            concurrent_fragments=self.concurrent_fragments,
+            output_template=self.output_template,
+            extras=self.extras,
+        )
+        if self.in_process:
+            return engine.download(**args, cancel_event=self.cancel_event,
+                                   pause_event=self.pause_event,
+                                   on_progress=self._on_progress, log_callback=self._on_log)
+        try:
+            return child.run_job(
+                "download", args,
+                on_progress=self._on_progress, on_log=self._on_log,
+                cancel_event=self.cancel_event, pause_event=self.pause_event,
+                kill_event=self.kill_event, share_bandwidth=True,
+            )
+        except child.ChildError as exc:
+            raise RuntimeError(str(exc)) from exc
 
     @Slot()
     def run(self) -> None:
@@ -114,18 +150,7 @@ class DownloadWorker(QRunnable):
         self.signals.started.emit(task_id)
         self.signals.progress.emit(task_id, Progress(status=TaskStatus.FETCHING))
         try:
-            path = engine.download(
-                self.task,
-                self.destination,
-                self.preset,
-                cancel_event=self.cancel_event,
-                pause_event=self.pause_event,
-                on_progress=self._on_progress,
-                log_callback=self._on_log,
-                concurrent_fragments=self.concurrent_fragments,
-                output_template=self.output_template,
-                extras=self.extras,
-            )
+            path = self._download()
         except engine.DownloadCancelled:
             self.signals.cancelled.emit(task_id)
         except Exception as exc:
@@ -151,7 +176,8 @@ class PlaylistFetchWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            title, tasks = engine.fetch_playlist(self.url, log_callback=self.signals.message.emit)
+            title, tasks = child.run_job("playlist", {"url": self.url},
+                                         on_log=self.signals.message.emit)
         except Exception as exc:
             self.signals.failed.emit(str(exc))
         else:
@@ -175,7 +201,8 @@ class VideoInfoWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            info = engine.fetch_video_info(self.url, log_callback=self.signals.message.emit)
+            info = child.run_job("video_info", {"url": self.url},
+                                 on_log=self.signals.message.emit)
         except Exception as exc:
             self.signals.failed.emit(str(exc))
         else:
@@ -278,6 +305,13 @@ class DownloadPool:
     def release(self, task_id: int) -> None:
         """Drop a finished worker so its signals object can be collected."""
         self._workers.pop(task_id, None)
+
+    def shutdown(self, timeout_ms: int = 3000) -> bool:
+        """Stop every download now (the app is quitting) and wait for the threads."""
+        for worker in list(self._workers.values()):
+            worker.kill()
+        self._pool.clear()  # never start what is still queued
+        return self._pool.waitForDone(timeout_ms)
 
     def wait_for_done(self, timeout_ms: int = 5000) -> bool:
         return self._pool.waitForDone(timeout_ms)

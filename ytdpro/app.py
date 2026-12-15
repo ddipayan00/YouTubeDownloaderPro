@@ -70,6 +70,16 @@ def run_self_test(app: QApplication) -> int:
             print(f"self-test FAILED: {module} is missing from this build", file=sys.stderr)
             return 1
     print(f"bundled      : {', '.join(required)}")
+    # Downloads run in child processes; in a frozen build a child is this very
+    # executable, which only works if the entry point calls freeze_support().
+    from .core import child
+
+    try:
+        answer = child.run_job("self_test", {})
+    except Exception as exc:
+        print(f"self-test FAILED: download process does not start: {exc}", file=sys.stderr)
+        return 1
+    print(f"download proc: ok ({answer})")
     if not ffmpeg:
         print("self-test FAILED: no ffmpeg available to this build", file=sys.stderr)
         return 1

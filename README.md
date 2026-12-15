@@ -20,6 +20,11 @@ pause/resume.
 - Fetch more playlists while one is downloading: their videos are added to the list (duplicates
   skipped) and can be queued straight away. Each keeps its own subfolder.
 - One dead or region-blocked video fails on its own row and the rest of the run carries on.
+- **The window never freezes**, however many downloads run: each one runs in its own process.
+- **Downloads share your connection equally.** Left alone, one download that opens several
+  connections (HLS) takes several times the bandwidth of a single-stream one; the app evens
+  that out every second while keeping the connection full. A download held back by a slow
+  server keeps what it gets, and the rest is split between the others.
 - Optional playlist subfolder, with files numbered in playlist order.
 
 **Single videos, one or many**
@@ -51,7 +56,8 @@ pause/resume.
   folder, copy the link.
 - **Drag & drop** a link onto the window, or copy one and switch back to the app — it
   offers to open it. Playlist links go to Playlist, everything else to Video.
-- Optional speed limit, embedded title/channel/chapters, and embedded English subtitles.
+- Optional total speed limit (shared equally between running downloads and applied to them
+  immediately), embedded title/channel/chapters, and embedded English subtitles.
 - Desktop notifications when a download finishes while the app is in the background.
 - Filter the playlist queue and retry every failed video with one click.
 - A **quality picker** grouped into automatic, fixed-resolution and audio choices, each with
@@ -257,7 +263,7 @@ macOS Apple Silicon and macOS Intel — and uploads one archive per platform. Th
 only way to produce every executable without owning every machine.
 
 ```bash
-git tag v1.1.1 && git push origin v1.1.1
+git tag v1.2.0 && git push origin v1.2.0
 ```
 
 The same workflow also builds and signs the Android APK. Pushing a `v*` tag attaches all
@@ -309,10 +315,12 @@ ytdpro/
 ├── settings.py            Persisted preferences (QSettings)
 ├── core/                  No Qt imports — usable from a script or a test
 │   ├── engine.py          yt-dlp wrapper: metadata, download, ffmpeg discovery
+│   ├── child.py           Runs yt-dlp work in a child process and relays its messages
+│   ├── bandwidth.py       Fair sharing of bandwidth between running downloads
 │   ├── formats.py         Quality presets and their format selectors
 │   ├── tasks.py           DownloadTask / Progress / TaskStatus + formatting
 │   ├── history.py         Persistent download history (JSON)
-│   └── workers.py         QRunnable workers and the app-wide DownloadPool
+│   └── workers.py         QRunnable workers and the app-wide DownloadPool (the one Qt module)
 └── ui/
     ├── main_window.py     Shell: backdrop, sidebar, pages, drawer, toasts, drag & drop
     ├── sidebar.py         Collapsible navigation with a sliding selection
@@ -342,14 +350,34 @@ tools/
 └── smoke_test.py          Launches a packaged build and verifies it starts
 ```
 
-**How the threading works.** Every blocking yt-dlp call runs in a `QRunnable` on a
-`QThreadPool`; results come back as Qt signals, which are delivered on the GUI thread, so no
-widget is ever touched from a worker. Both pages submit to one `DownloadPool`, whose "at
+**How the threading works.** Every yt-dlp call (download, video info, playlist) runs in a
+child process started by `core/child.py`. yt-dlp does a lot of pure-Python work, and a
+thread doing it holds Python's interpreter lock and stalls every other thread, the window's
+included; a separate process has its own lock. Measured with six real downloads, the longest
+event-loop delay fell from 3.5 s to 10 ms (and total throughput rose from about 13 to 28 MB/s
+in that test, the downloads no longer competing for the lock). Each child is
+driven by a `QRunnable` on a `QThreadPool` that only relays its progress and log messages
+(at most ten a second); results come back as Qt signals, which are delivered on the GUI
+thread, so no widget is ever touched from a worker. Children are started with `spawn` on
+every platform (forking a Qt process is unsafe), which is why `run.py` calls
+`multiprocessing.freeze_support()` before importing anything else, and why `--self-test`
+starts one. Both pages submit to one `DownloadPool`, whose "at
 once" limit is `QThreadPool.setMaxThreadCount()` — submitted work beyond that limit queues
 instead of running, ordered by priority (single videos first) and then first-in, first-out.
 A download paused before it got a thread "parks" and is re-submitted on resume, so a paused
-item never holds a slot that queued work could use. Cancellation is a `threading.Event` per task that the yt-dlp progress hook checks
-on every callback.
+item never holds a slot that queued work could use. Pause and cancel are events shared with
+the child, which its yt-dlp progress hook checks on every block; a child that does not stop
+within a few seconds of a cancel is terminated, and quitting the app terminates them all.
+
+**How bandwidth is shared.** The parent tracks every running download's speed, and once a
+second hands each child a cap that it enforces from its progress hook, a token bucket that
+sleeps the transferring thread. Capping in the hook works for fragmented (HLS) downloads too,
+where yt-dlp's own `ratelimit` is copied per fragment thread. The caps are max-min fair:
+downloads held back by something else (a slow server) keep what they use, and the rest is
+split equally. With no limit set, the governor tells a slow-server download from one that is
+merely crowded out by watching whether it takes up bandwidth that frees up; it only probes for
+more when every download uses its whole share. See `core/bandwidth.py` and the simulations in
+`tests/test_bandwidth.py`.
 
 `core/` deliberately imports no Qt, so the download engine can be driven from a plain script:
 
@@ -395,4 +423,4 @@ YouTube's Terms of Service. That is on you.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-Version: 1.1.1
+Version: 1.2.0

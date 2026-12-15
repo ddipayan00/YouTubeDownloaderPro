@@ -146,7 +146,6 @@ class Settings:
         from .core.engine import DownloadExtras
 
         return DownloadExtras(
-            rate_limit_kib=self.speed_limit_kib,
             embed_metadata=self.embed_metadata,
             embed_subtitles=self.embed_subtitles,
         )

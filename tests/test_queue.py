@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from ytdpro.core import engine  # noqa: E402
 from ytdpro.core.formats import preset_by_label  # noqa: E402
 from ytdpro.core.tasks import DownloadTask, Progress, TaskStatus  # noqa: E402
-from ytdpro.core.workers import DownloadPool  # noqa: E402
+from ytdpro.core.workers import DownloadPool, DownloadWorker  # noqa: E402
 from ytdpro.ui.playlist_model import PlaylistModel  # noqa: E402
 from ytdpro.ui.queue import QueueController, QueueItem, split_links  # noqa: E402
 
@@ -68,6 +68,8 @@ class FakeDownloads:
 def fake(monkeypatch):
     downloads = FakeDownloads()
     monkeypatch.setattr(engine, "download", downloads)
+    # A spawned child would not see the monkeypatch: run on the worker thread.
+    monkeypatch.setattr(DownloadWorker, "in_process", True)
     return downloads
 
 

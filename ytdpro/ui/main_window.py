@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.bandwidth import GOVERNOR
 from ..core.engine import (
     JS_RUNTIME_HINT,
     cookie_source,
@@ -61,6 +62,7 @@ class MainWindow(QMainWindow):
         self._has_ffmpeg = find_ffmpeg() is not None
         self._history = history or HistoryStore(app_data_dir() / "history.json")
         set_cookie_source(settings.cookie_source())
+        GOVERNOR.set_total_limit(settings.speed_limit_kib * 1024)
 
         self._palette = theme.resolve(settings.theme_mode, settings.accent)
         app = QApplication.instance()
@@ -526,6 +528,5 @@ class MainWindow(QMainWindow):
             self.tray.hide()
         self.single_tab.shutdown()
         self.playlist_tab.shutdown()
-        self.download_pool.cancel_all()
-        self.download_pool.wait_for_done(3000)
+        self.download_pool.shutdown(3000)
         super().closeEvent(event)
