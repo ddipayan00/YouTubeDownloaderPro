@@ -263,7 +263,7 @@ macOS Apple Silicon and macOS Intel — and uploads one archive per platform. Th
 only way to produce every executable without owning every machine.
 
 ```bash
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.2.1 && git push origin v1.2.1
 ```
 
 The same workflow also builds and signs the Android APK. Pushing a `v*` tag attaches all
@@ -423,4 +423,4 @@ YouTube's Terms of Service. That is on you.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-Version: 1.2.0
+Version: 1.2.1

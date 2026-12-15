@@ -116,8 +116,6 @@ def _child_main(conn, target: str, kwargs: dict, setup: ChildSetup,
         last_progress[0] = now
         send("progress", progress)
 
-    func = _resolve(target)
-    call = dict(kwargs)
     hooks = {
         "cancel_event": cancel_event,
         "pause_event": pause_event,
@@ -125,9 +123,10 @@ def _child_main(conn, target: str, kwargs: dict, setup: ChildSetup,
         "throttle": ChildThrottle(lambda: cap.value).report,
         "log_callback": lambda line: send("log", line),
     }
-    accepted = inspect.signature(func).parameters
-    call.update({name: hook for name, hook in hooks.items() if name in accepted})
     try:
+        func = _resolve(target)
+        accepted = inspect.signature(func).parameters
+        call = {**kwargs, **{name: hook for name, hook in hooks.items() if name in accepted}}
         result = func(**call)
     except engine.DownloadCancelled:
         send("cancelled", None)

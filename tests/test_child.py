@@ -30,6 +30,11 @@ def test_result_and_log_come_back_from_another_process():
     assert lines == [f"child pid {result['pid']}"]
 
 
+def test_an_unknown_job_is_reported_not_hung():
+    with pytest.raises(child.ChildError, match="No module named"):
+        child.run_job("no_such_module:job", {})
+
+
 def test_errors_keep_their_message():
     with pytest.raises(child.ChildError, match="no such video"):
         child.run_job(J + "fail", {"message": "no such video"})
@@ -88,14 +93,23 @@ def test_window_thread_stays_responsive_while_a_child_holds_its_gil():
     lateness = []
     done = threading.Event()
 
+    failure = []
+
     def run():
-        child.run_job(J + "hold_the_gil", {"n": 27})
-        done.set()
+        try:
+            child.run_job(J + "hold_the_gil", {"n": 25})
+        except Exception as exc:
+            failure.append(exc)
+        finally:
+            done.set()
 
     threading.Thread(target=run, daemon=True).start()
     last = time.perf_counter()
+    deadline = last + 120
     while not done.wait(0.01):
+        assert time.perf_counter() < deadline, "the job never finished"
         now = time.perf_counter()
         lateness.append(now - last - 0.01)
         last = now
+    assert not failure, failure
     assert lateness and max(lateness) < 0.25
