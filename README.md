@@ -126,6 +126,11 @@ cookies are read on your machine and only sent to YouTube. When the error appear
 *Set up cookies* button takes you straight there. Chromium-based browsers can lock their cookie
 database while open; if reading fails, close the browser or use Firefox.
 
+On Linux, Chrome, Brave, Edge and other Chromium browsers encrypt their cookies with a key kept
+in your desktop keyring (GNOME Keyring or KWallet); the app unlocks it the way the browser
+does. If cookies cannot be read for any reason, the app carries on without them and says
+why once, instead of failing every download.
+
 ### HTTP 403 Forbidden
 
 YouTube sometimes refuses a freshly signed stream link. A download that hits a 403 is retried
@@ -252,7 +257,7 @@ macOS Apple Silicon and macOS Intel — and uploads one archive per platform. Th
 only way to produce every executable without owning every machine.
 
 ```bash
-git tag v1.1.0 && git push origin v1.1.0
+git tag v1.1.1 && git push origin v1.1.1
 ```
 
 The same workflow also builds and signs the Android APK. Pushing a `v*` tag attaches all
@@ -390,4 +395,4 @@ YouTube's Terms of Service. That is on you.
 ## License
 
 MIT — see [LICENSE](LICENSE).
-Version: 1.1.0
+Version: 1.1.1

@@ -59,11 +59,17 @@ def run_self_test(app: QApplication) -> int:
     print(f"sections     : {window.section_names()}")
     print(f"ffmpeg       : {ffmpeg or 'NOT FOUND'}")
     print(f"js runtime   : {describe_js_runtime() or 'none found'}")
-    try:
-        import yt_dlp_ejs  # noqa: F401  (the solver scripts must be in the build)
-    except ImportError:
-        print("self-test FAILED: yt-dlp-ejs is missing from this build", file=sys.stderr)
-        return 1
+    # The challenge solver, browser impersonation, and (Linux) the keyring access
+    # that decrypts Chrome-family cookies must all be in the build.
+    required = ["yt_dlp_ejs", "curl_cffi"] + (["secretstorage"] if sys.platform == "linux"
+                                               else [])
+    for module in required:
+        try:
+            __import__(module)
+        except ImportError:
+            print(f"self-test FAILED: {module} is missing from this build", file=sys.stderr)
+            return 1
+    print(f"bundled      : {', '.join(required)}")
     if not ffmpeg:
         print("self-test FAILED: no ffmpeg available to this build", file=sys.stderr)
         return 1

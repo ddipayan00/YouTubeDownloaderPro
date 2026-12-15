@@ -98,12 +98,41 @@ class CookieSource:
 
 
 _cookies = CookieSource()
+_COOKIE_KEYS = frozenset({"cookiesfrombrowser", "cookiefile"})
+_COOKIE_ERROR = re.compile(r"cookie|secretstorage|keyring|kwallet|decrypt", re.IGNORECASE)
+# Why the chosen cookies last failed to load, so a bot-check error can say so.
+_cookie_failure = ""
 
 
 def set_cookie_source(source: CookieSource) -> None:
     """Applies to every metadata fetch and download started afterwards."""
-    global _cookies
+    global _cookies, _cookie_failure
     _cookies = source
+    _cookie_failure = ""
+
+
+def is_cookie_error(message: str) -> bool:
+    return bool(_COOKIE_ERROR.search(message))
+
+
+def _clean(message: str) -> str:
+    """yt-dlp re-wraps its errors, leaving 'ERROR: ERROR: ...'; keep the text once."""
+    return re.sub(r"^(?:\s*ERROR:\s*)+", "", message.strip())
+
+
+def cookie_problem(message: str) -> str:
+    """A plain explanation of why the chosen browser's cookies could not be read."""
+    name = _cookies.describe() or "browser"
+    lowered = message.lower()
+    if "secretstorage" in lowered or "keyring" in lowered or "kwallet" in lowered:
+        return (f"{name} encrypts its cookies with a key kept in your system keyring, and it "
+                "could not be unlocked. Use Firefox, or export a cookies.txt file, in Settings.")
+    if "could not find" in lowered or "no such file" in lowered:
+        return (f"{name}'s cookie store was not found. Open {name} once and sign in to "
+                "YouTube, or pick another browser in Settings.")
+    if "locked" in lowered or "permission" in lowered:
+        return f"{name}'s cookie store is locked. Close {name} and try again."
+    return f"{name}'s cookies could not be read ({_clean(message)})."
 
 
 def cookie_source() -> CookieSource:
@@ -137,19 +166,17 @@ def explain_error(message: str, *, has_ffmpeg: bool) -> str:
         return FFMPEG_HINT
     lowered = message.lower()
     if "confirm you" in lowered and "not a bot" in lowered:
+        if _cookies.enabled and _cookie_failure:
+            return ("YouTube asked to confirm you're not a bot, and your sign-in cookies "
+                    f"could not be used: {_cookie_failure}")
         if _cookies.enabled:
             return BOT_CHECK_WITH_COOKIES_HINT.format(source=_cookies.describe())
         return BOT_CHECK_HINT
-    if _cookies.browser and ("cookie" in lowered or "keyring" in lowered):
-        return (
-            f"Could not read your {_cookies.describe()} cookies. Make sure {_cookies.describe()} "
-            "is installed and has been opened at least once (close it if it keeps the cookie "
-            "database locked), or pick another browser or a cookies.txt file in Settings.\n\n"
-            f"Details: {message}"
-        )
+    if _cookies.enabled and is_cookie_error(message):
+        return f"Could not read your sign-in cookies. {cookie_problem(message)}"
     if is_forbidden(message):
         return FORBIDDEN_HINT if find_js_runtimes() else f"{FORBIDDEN_HINT} {JS_RUNTIME_HINT}"
-    return message
+    return _clean(message)
 
 
 def _candidate_roots() -> list[Path]:
@@ -341,6 +368,10 @@ def _base_options(log_callback: LogCallback | None) -> dict:
         "logger": _YdlLogger(log_callback),
     }
     options |= _cookies.options()
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        # Also for metadata-only calls, which otherwise warn "ffmpeg not found".
+        options["ffmpeg_location"] = ffmpeg
     runtimes = find_js_runtimes()
     if runtimes:
         # A fresh dict per call: yt-dlp normalises the one it is given in place.
@@ -348,12 +379,45 @@ def _base_options(log_callback: LogCallback | None) -> dict:
     return options
 
 
+def _extract(options: dict, url: str, *, download: bool,
+             log_callback: LogCallback | None = None) -> tuple[dict | None, str]:
+    """Run one yt-dlp extraction; returns (info, final file path when downloading).
+
+    If the chosen sign-in cookies cannot be loaded (a locked or encrypted
+    browser store, say), carry on without them rather than failing a request
+    that might not need them, and say why once.
+    """
+    global _cookie_failure
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=download)
+            path = ""
+            if download and info:
+                requested = info.get("requested_downloads") or []
+                if requested:
+                    path = requested[0].get("filepath", "")
+                if not path:
+                    path = ydl.prepare_filename(info)
+            return info, path
+    except DownloadCancelled:
+        raise
+    except Exception as exc:
+        if not (_COOKIE_KEYS & options.keys()) or not is_cookie_error(str(exc)):
+            raise
+        problem = cookie_problem(str(exc))
+        if problem != _cookie_failure:
+            _cookie_failure = problem
+            if log_callback:
+                log_callback(f"Warning: Continuing without sign-in cookies. {problem}")
+        trimmed = {k: v for k, v in options.items() if k not in _COOKIE_KEYS}
+        return _extract(trimmed, url, download=download, log_callback=log_callback)
+
+
 def fetch_video_info(url: str, log_callback: LogCallback | None = None) -> dict:
     """Resolve a single video URL to its metadata dict."""
     options = _base_options(log_callback) | {"skip_download": True}
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info, _ = _extract(options, url, download=False, log_callback=log_callback)
     except Exception as exc:  # yt-dlp raises a wide range of error types
         raise MetadataError(explain_error(str(exc), has_ffmpeg=True)) from exc
     if not info:
@@ -380,8 +444,7 @@ def fetch_playlist(
         "noplaylist": False,
     }
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info, _ = _extract(options, url, download=False, log_callback=log_callback)
     except Exception as exc:
         raise MetadataError(explain_error(str(exc), has_ffmpeg=True)) from exc
 
@@ -601,14 +664,8 @@ def download(
     attempts = 1 + FORBIDDEN_RETRIES
     for attempt in range(1, attempts + 1):
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(task.url, download=True)
-                if info:
-                    requested = info.get("requested_downloads") or []
-                    if requested:
-                        final_path = requested[0].get("filepath", "")
-                    if not final_path:
-                        final_path = ydl.prepare_filename(info)
+            _info, final_path = _extract(options, task.url, download=True,
+                                         log_callback=log_callback)
             break
         except DownloadCancelled:
             raise

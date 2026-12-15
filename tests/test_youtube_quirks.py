@@ -164,4 +164,60 @@ class TestCookies:
         engine.set_cookie_source(engine.CookieSource(browser="brave"))
         msg = engine.explain_error("could not find brave cookies database in /x",
                                    has_ffmpeg=True)
-        assert msg.startswith("Could not read your Brave cookies")
+        assert msg.startswith("Could not read your sign-in cookies")
+        assert "Brave's cookie store was not found" in msg
+
+
+class TestCookieFallback:
+    @pytest.fixture(autouse=True)
+    def _reset(self):
+        engine.set_cookie_source(engine.CookieSource(browser="chrome"))
+        yield
+        engine.set_cookie_source(engine.CookieSource())
+
+    def _fake(self, monkeypatch, error: str):
+        seen = []
+
+        class FakeYDL:
+            def __init__(self, options):
+                self.options = options
+                seen.append(dict(options))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def extract_info(self, url, download):
+                if "cookiesfrombrowser" in self.options:
+                    raise Exception(error)
+                return {"title": "ok"}
+
+        monkeypatch.setattr(engine.yt_dlp, "YoutubeDL", FakeYDL)
+        return seen
+
+    def test_unreadable_cookies_fall_back_once(self, monkeypatch):
+        seen = self._fake(monkeypatch, "ERROR: ERROR: secretstorage not available as the "
+                                       "`secretstorage` module is not installed")
+        lines: list[str] = []
+        assert engine.fetch_video_info("https://y/1", log_callback=lines.append)["title"] == "ok"
+        assert "cookiesfrombrowser" in seen[0] and "cookiesfrombrowser" not in seen[1]
+        assert len(lines) == 1 and "keyring" in lines[0]
+        engine.fetch_video_info("https://y/2", log_callback=lines.append)
+        assert len(lines) == 1  # the same problem is only reported once
+
+    def test_bot_check_mentions_the_cookie_problem(self, monkeypatch):
+        self._fake(monkeypatch, "secretstorage not available")
+        engine.fetch_video_info("https://y/1")
+        msg = engine.explain_error("Sign in to confirm you’re not a bot", has_ffmpeg=True)
+        assert "could not be used" in msg and "keyring" in msg
+
+    def test_other_errors_are_not_swallowed(self, monkeypatch):
+        self._fake(monkeypatch, "HTTP Error 404: Not Found")
+        with pytest.raises(engine.MetadataError, match="404"):
+            engine.fetch_video_info("https://y/1")
+
+
+def test_repeated_error_prefix_is_trimmed():
+    assert engine.explain_error("ERROR: ERROR: boom", has_ffmpeg=True) == "boom"

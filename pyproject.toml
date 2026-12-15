@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "youtube-downloader-pro"
-version = "1.1.0"
+version = "1.1.1"
 description = "A Qt desktop front end for yt-dlp with parallel playlist downloads"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,8 +21,11 @@ classifiers = [
 ]
 dependencies = [
     "PySide6>=6.7",
-    "yt-dlp>=2025.11.12",
-    "yt-dlp-ejs>=0.3",
+    # [default] pins the yt-dlp-ejs challenge solver that matches this yt-dlp;
+    # [curl-cffi] lets it impersonate a browser, which YouTube's CDN prefers.
+    "yt-dlp[default,curl-cffi]>=2026.12.12",
+    # Lets yt-dlp decrypt Chrome/Brave/Edge cookies via the desktop keyring.
+    "secretstorage>=3.3; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]
